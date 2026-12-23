@@ -397,8 +397,9 @@ def fuse_verdict(a_flag, b_flag, c_flag):
 
     return "Likely Safe"
 
-def analyze_input(input_type, content, url=None):
+def analyze_input(input_type, content, url=None, unavailable_sources=None):
     text_parts = []
+    unavailable_sources = unavailable_sources or []
 
     if content:
         text_parts.append(content)
@@ -439,13 +440,27 @@ def analyze_input(input_type, content, url=None):
         unavailable = ["content"]
         if url_error:
             unavailable.insert(0, "url")
+        if unavailable_sources:
+            unavailable.append("uploaded_files")
+        missing_details = [
+            f"{source['filename']}: {source['error']}"
+            for source in unavailable_sources
+        ]
+        if url_error:
+            missing_details.append(f"Application URL: {url_error}")
+        error_message = (
+            "No usable content remains. " + "; ".join(missing_details)
+            if missing_details
+            else "Please provide posting text or an application URL."
+        )
         return {
-            "error": (
-                "Could not retrieve sufficient content from the application URL. Please paste the posting text."
-                if url_error
-                else "Please provide posting text or an application URL."
-            ),
-            "coverage": {"status": "insufficient", "completed": [], "unavailable": unavailable}
+            "error": error_message,
+            "coverage": {
+                "status": "insufficient",
+                "completed": [],
+                "unavailable": unavailable,
+                "unavailable_sources": unavailable_sources,
+            }
         }
 
     text_for_llm = "\n\n".join(text_parts)
@@ -482,6 +497,8 @@ def analyze_input(input_type, content, url=None):
     unavailable = []
     if url_error:
         unavailable.append("url")
+    if unavailable_sources:
+        unavailable.append("uploaded_files")
     if not c_result.get("available"):
         unavailable.append("contextual")
     else:
@@ -508,6 +525,11 @@ def analyze_input(input_type, content, url=None):
         "structural": a_result,
         "technical": b_result,
         "contextual": c_result,
-        "coverage": {"status": status, "completed": completed, "unavailable": unavailable},
+        "coverage": {
+            "status": status,
+            "completed": completed,
+            "unavailable": unavailable,
+            "unavailable_sources": unavailable_sources,
+        },
         "verdict_reason": verdict_reason
     }

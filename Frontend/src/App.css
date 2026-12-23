@@ -145,6 +145,117 @@ input[type="url"]:focus {
   background: white;
 }
 
+.file-picker {
+  width: 100%;
+  padding: 11px;
+  border: 1px dashed #aab4c5;
+  border-radius: 10px;
+  background: #fafbfc;
+  color: #475467;
+}
+
+.uploaded-files {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.uploaded-file {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 9px;
+  background: #fafbfc;
+}
+
+.uploaded-file-info {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+  color: #475467;
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+
+.uploaded-file-info strong {
+  color: #172033;
+}
+
+.file-success .file-status {
+  color: #047857;
+}
+
+.file-error .file-status {
+  color: #be123c;
+}
+
+.file-pending .file-status {
+  color: #92400e;
+}
+
+.remove-file-btn {
+  flex: 0 0 auto;
+  border: 1px solid #d9dee8;
+  border-radius: 7px;
+  background: white;
+  padding: 6px 9px;
+  color: #475467;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.remove-file-btn:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+.input-error {
+  margin-top: 9px;
+  color: #be123c;
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.continue-partial-btn {
+  margin-top: 10px;
+  border: 1px solid #d97706;
+  border-radius: 8px;
+  background: #fffbeb;
+  color: #92400e;
+  padding: 9px 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.source-warning {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid #fcd34d;
+  border-radius: 9px;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.source-warning p {
+  margin: 0;
+}
+
+.source-warning p + p {
+  margin-top: 6px;
+}
+
+.continue-partial-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
 .analyze-btn {
   width: 100%;
   margin-top: 18px;
@@ -293,6 +404,15 @@ input[type="url"]:focus {
   background: #fffbeb;
   color: #92400e;
   border: 1px solid #fcd34d;
+}
+
+.unavailable-source-list {
+  margin: 8px 0 0;
+  padding: 0 0 0 22px;
+  color: #92400e;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .signal-list {

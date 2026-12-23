@@ -19,18 +19,62 @@ The internship includes a structured onboarding process and regular mentorship f
 
 The internship is remote and will run for 8 weeks. Interested candidates can apply through the official company application process. There is no application fee or payment required to apply.`;
 
-export default function SkillInput({ onAnalyze, loading, onDemo, onClear }) {
+export default function SkillInput({ onAnalyze, loading, onDemo, onClear, documents, extracting, onFilesSelected, onRemoveFile }) {
   const [content, setContent] = useState("");
   const [url, setUrl] = useState("");
+  const [inputError, setInputError] = useState("");
+  const failedDocuments = documents.filter((document) => document.status === "error");
+  const hasAvailableSource = Boolean(
+    content.trim() || url.trim() || documents.some((document) => document.status === "success" && document.text)
+  );
 
-  const submit = () => {
-    onAnalyze(content, url);
+  const submit = (continueWithPartial = false) => {
+    setInputError("");
+    if (documents.some((document) => document.status === "pending")) {
+      setInputError("Wait for file extraction to finish before analyzing.");
+      return;
+    }
+    const extractedText = documents.map((document) => document.text).filter(Boolean).join("\n\n");
+    const combinedText = [content.trim(), extractedText].filter(Boolean).join("\n\n");
+    if (failedDocuments.length && !combinedText.trim() && !url.trim()) {
+      setInputError("All selected files failed extraction and no pasted text or URL is available. Remove failed files or add another source.");
+      return;
+    }
+    if (failedDocuments.length && !continueWithPartial) {
+      return;
+    }
+    if (combinedText.length > 20000) {
+      setInputError("Pasted and extracted text exceeds the 20,000 character analysis limit. Remove a file or shorten the pasted text.");
+      return;
+    }
+    onAnalyze(combinedText, url, failedDocuments.map(({ filename, error }) => ({ filename, error })));
   };
 
   const loadDemo = (text) => {
     setContent(text);
     setUrl("");
+    setInputError("");
+    onClear();
     onDemo(text);
+  };
+
+  const clearInputs = () => {
+    setContent("");
+    setUrl("");
+    setInputError("");
+    onClear();
+  };
+
+  const handleFileSelection = (event) => {
+    if (event.target.files?.length) {
+      if (documents.length + event.target.files.length > 5) {
+        setInputError("You can select up to five files at a time. Remove a selected file before adding another.");
+      } else {
+        setInputError("");
+        onFilesSelected(event.target.files);
+      }
+    }
+    event.target.value = "";
   };
 
   return (
@@ -47,6 +91,64 @@ export default function SkillInput({ onAnalyze, loading, onDemo, onClear }) {
       />
 
       <label>
+        Upload documents <span>(PDF, DOCX, TXT, PNG, JPG, JPEG; up to 8 MB each)</span>
+      </label>
+      <input
+        className="file-picker"
+        type="file"
+        accept=".pdf,.docx,.txt,.png,.jpg,.jpeg,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,image/png,image/jpeg"
+        multiple
+        onChange={handleFileSelection}
+        disabled={loading || extracting}
+      />
+      {documents.length > 0 && (
+        <ul className="uploaded-files" aria-live="polite">
+          {documents.map((document) => (
+            <li className={`uploaded-file file-${document.status}`} key={document.id}>
+              <div className="uploaded-file-info">
+                <strong>{document.filename}</strong>
+                <span>{document.mime_type}</span>
+                <span className="file-status">
+                  {document.status === "pending"
+                    ? "Extracting..."
+                    : document.status === "success"
+                      ? `Extracted ${document.char_count?.toLocaleString() || 0} characters${document.truncated ? " (shortened)" : ""}`
+                      : document.error || "Extraction failed."}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="remove-file-btn"
+                onClick={() => onRemoveFile(document.id)}
+                disabled={extracting || loading}
+                aria-label={`Remove ${document.filename}`}
+              >
+                Remove
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {failedDocuments.length > 0 && (
+        <div className="source-warning" role="alert">
+          <p>Some uploaded sources are unavailable. Review each file's error above.</p>
+          {hasAvailableSource ? (
+            <button
+              type="button"
+              className="continue-partial-btn"
+              onClick={() => submit(true)}
+              disabled={loading || extracting}
+            >
+              Continue with available sources
+            </button>
+          ) : (
+            <p>Add pasted text or a URL, or remove the failed files, before analyzing.</p>
+          )}
+        </div>
+      )}
+      {inputError && <div className="input-error" role="alert">{inputError}</div>}
+
+      <label>
         Application / Posting Link <span>(optional)</span>
       </label>
       <input
@@ -57,7 +159,7 @@ export default function SkillInput({ onAnalyze, loading, onDemo, onClear }) {
         disabled={loading}
       />
 
-      <button className="analyze-btn" onClick={submit} disabled={loading}>
+      <button className="analyze-btn" onClick={submit} disabled={loading || extracting}>
         {loading ? "Analyzing..." : "Analyze Opportunity →"}
       </button>
 
@@ -81,17 +183,13 @@ export default function SkillInput({ onAnalyze, loading, onDemo, onClear }) {
         </button>
       </div>
 
-      {(content || url) && !loading && (
+      {(content || url || documents.length > 0) && !loading && !extracting && (
         <button
-  className="clear-btn"
-  onClick={() => {
-    setContent("");
-    setUrl("");
-    onClear();
-  }}
->
-  Clear
-</button>
+          className="clear-btn"
+          onClick={clearInputs}
+        >
+          Clear
+        </button>
       )}
     </section>
   );

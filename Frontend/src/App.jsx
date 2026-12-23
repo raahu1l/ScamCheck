@@ -4,6 +4,7 @@ import SkillInput from "./components/SkillInput";
 import ResultCard from "./components/ResultCard";
 
 const API_URL = "https://scamcheck-abxa.onrender.com/analyze";
+const EXTRACT_URL = API_URL.replace(/\/analyze$/, "/extract");
 
 const WELLBRIDGE_SAMPLE = `Welcome Letter
 
@@ -28,8 +29,52 @@ function App() {
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [documents, setDocuments] = useState([]);
+  const [extracting, setExtracting] = useState(false);
 
-  const analyze = async (content, url) => {
+  const extractFiles = async (fileList) => {
+    const selected = Array.from(fileList);
+    const entries = selected.map((file, index) => ({
+      id: `${file.name}-${file.size}-${file.lastModified}-${Date.now()}-${index}`,
+      filename: file.name,
+      mime_type: file.type || "Unknown file type",
+      status: "pending",
+      text: "",
+    }));
+    setDocuments((current) => [...current, ...entries]);
+    setError("");
+    setResult(null);
+    setExtracting(true);
+
+    try {
+      const body = new FormData();
+      selected.forEach((file) => body.append("files", file));
+      const response = await fetch(EXTRACT_URL, { method: "POST", body });
+      const data = await response.json();
+      const results = data.files || selected.map((file) => ({
+        filename: file.name,
+        status: "error",
+        error: data.error || "Extraction failed.",
+      }));
+      setDocuments((current) => current.map((document) => {
+        const index = entries.findIndex((entry) => entry.id === document.id);
+        if (index < 0) return document;
+        const extracted = results[index] || { status: "error", error: "No extraction result was returned." };
+        return { ...document, ...extracted, id: document.id };
+      }));
+    } catch (err) {
+      setDocuments((current) => current.map((document) => (
+        entries.some((entry) => entry.id === document.id)
+          ? { ...document, status: "error", error: "Could not reach the document extraction service." }
+          : document
+      )));
+      setError(err.message || "File extraction failed.");
+    } finally {
+      setExtracting(false);
+    }
+  };
+
+  const analyze = async (content, url, unavailableSources = []) => {
     if (!content.trim() && !url.trim()) {
       setError("Paste the posting text or provide an application link.");
       return;
@@ -49,6 +94,7 @@ function App() {
           type: "text",
           content: content.trim(),
           url: url.trim() || null,
+          unavailable_sources: unavailableSources,
         }),
       });
 
@@ -94,10 +140,15 @@ function App() {
         <SkillInput
           onAnalyze={analyze}
           loading={loading}
+          documents={documents}
+          extracting={extracting}
+          onFilesSelected={extractFiles}
+          onRemoveFile={(id) => setDocuments((current) => current.filter((file) => file.id !== id))}
           onDemo={(text) => analyze(text, "")}
           onClear={() => {
             setResult(null);
             setError("");
+            setDocuments([]);
           }}
         />
 

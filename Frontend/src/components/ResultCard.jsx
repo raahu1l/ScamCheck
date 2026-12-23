@@ -17,6 +17,7 @@ export default function ResultCard({ result }) {
   const technical = result.technical || {};
   const coverage = result.coverage || { status: "complete", unavailable: [] };
   const unavailable = coverage.unavailable || [];
+  const unavailableSources = coverage.unavailable_sources || [];
   const incompleteCaution = verdict === "Caution" && result.verdict_reason === "incomplete_analysis";
 
   const sections = [
@@ -84,6 +85,15 @@ export default function ResultCard({ result }) {
         {verdict === "Caution" && result.verdict_reason === "risk_signals" && " Caution is based on a detected risk signal."}
         {coverage.status !== "complete" && " Treat this verdict as provisional and verify the opportunity independently."}
       </div>
+      {unavailableSources.length > 0 && (
+        <ul className="unavailable-source-list" aria-label="Sources that could not be analyzed">
+          {unavailableSources.map((source, index) => (
+            <li key={`${source.filename}-${index}`}>
+              <b>{source.filename}</b>: {source.error}
+            </li>
+          ))}
+        </ul>
+      )}
 
       <div className="signal-list">
         {sections.map((section) => (
