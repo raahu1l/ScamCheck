@@ -162,6 +162,9 @@ def scrape_google_form(url):
             if q.strip()
         ))
 
+        if not questions:
+            return {"flag": False, "error": "No form questions could be extracted.", "all_questions": [], "matched_fields": []}
+
         evidence_patterns = {
             "Payment screenshot requested": [
                 "payment screenshot",
@@ -246,7 +249,7 @@ def scrape_generic_page(url):
         resp = safe_get(url)
 
         if resp.status_code >= 400:
-            return ""
+            return None
 
         soup = BeautifulSoup(
             resp.text,
@@ -261,19 +264,20 @@ def scrape_generic_page(url):
         ]):
             tag.decompose()
 
-        return soup.get_text(
+        extracted = soup.get_text(
             separator=" ",
             strip=True
         )[:5000]
+        return extracted if len(extracted.strip()) >= 80 else None
 
-    except requests.RequestException:
-        return ""
+    except requests.RequestException as e:
+        return None
 
-    except ValueError:
-        return ""
+    except ValueError as e:
+        return None
 
     except Exception:
-        return ""
+        return None
 
 def call_groq_contextual(text, a_result, b_result):
     prompt = f"""You are analyzing a job, internship, scholarship, or recruitment posting.
@@ -357,30 +361,33 @@ Posting and extracted evidence:
             raw
         )
 
-        return json.loads(raw)
+        result = json.loads(raw)
+        if not isinstance(result, dict) or not isinstance(result.get("contextual_flag"), bool):
+            raise ValueError("Invalid contextual response")
+        return {**result, "available": True}
 
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError):
         return {
             "contextual_flag": False,
-            "flags_triggered": ["Could not parse contextual analysis."],
+            "flags_triggered": [],
             "follow_up_question": "",
-            "advice": "The contextual analysis could not be parsed."
+            "advice": "The contextual analysis could not be parsed.",
+            "available": False,
+            "error": "Contextual analysis response was invalid."
         }
 
     except Exception as e:
         return {
             "contextual_flag": False,
-            "flags_triggered": ["Contextual analysis unavailable."],
+            "flags_triggered": [],
             "follow_up_question": "Can you verify the opportunity directly through the organization's official website?",
-            "advice": "Contextual AI analysis was unavailable, so verify the opportunity independently before proceeding."
+            "advice": "Contextual AI analysis was unavailable, so verify the opportunity independently before proceeding.",
+            "available": False,
+            "error": "Contextual AI analysis was unavailable."
         }
 
 def fuse_verdict(a_flag, b_flag, c_flag):
-    flags = sum([
-        a_flag,
-        b_flag,
-        c_flag
-    ])
+    flags = sum(bool(flag) for flag in (a_flag, b_flag, c_flag) if flag is not None)
 
     if (a_flag and c_flag) or flags >= 2:
         return "High Risk"
@@ -396,9 +403,11 @@ def analyze_input(input_type, content, url=None):
     if content:
         text_parts.append(content)
 
+    url_error = None
     if url:
         if "docs.google.com/forms" in url:
             url_result = scrape_google_form(url)
+            url_error = url_result.get("error")
 
             if url_result.get("all_questions"):
                 text_parts.append(
@@ -420,16 +429,23 @@ def analyze_input(input_type, content, url=None):
             if scraped_text:
                 text_parts.append(scraped_text)
 
-            url_technical = check_technical_signals(
-                scraped_text if scraped_text else ""
-            )
+            url_error = "Could not retrieve or extract sufficient page content." if scraped_text is None else None
+            url_technical = check_technical_signals(scraped_text or "")
 
     else:
         url_technical = None
 
     if not text_parts:
+        unavailable = ["content"]
+        if url_error:
+            unavailable.insert(0, "url")
         return {
-            "error": "Please provide posting text or an application URL."
+            "error": (
+                "Could not retrieve sufficient content from the application URL. Please paste the posting text."
+                if url_error
+                else "Please provide posting text or an application URL."
+            ),
+            "coverage": {"status": "insufficient", "completed": [], "unavailable": unavailable}
         }
 
     text_for_llm = "\n\n".join(text_parts)
@@ -449,21 +465,49 @@ def analyze_input(input_type, content, url=None):
         "url_signal": url_technical
     }
 
+    sufficient_content = len(text_for_llm.strip()) >= 80
     c_result = call_groq_contextual(
         text_for_llm,
         a_result,
         b_result
-    )
+    ) if sufficient_content else {"contextual_flag": False, "flags_triggered": [], "follow_up_question": "", "advice": "There was not enough posting content for contextual analysis.", "available": False, "error": "Insufficient extracted content."}
 
     verdict = fuse_verdict(
         a_result["flag"],
         b_result["flag"],
-        c_result["contextual_flag"]
+        c_result["contextual_flag"] if c_result.get("available") else None
+    )
+
+    completed = ["structural", "technical"]
+    unavailable = []
+    if url_error:
+        unavailable.append("url")
+    if not c_result.get("available"):
+        unavailable.append("contextual")
+    else:
+        completed.append("contextual")
+    if not sufficient_content:
+        unavailable.append("content")
+
+    status = "insufficient" if not sufficient_content else "partial" if unavailable else "complete"
+    has_risk_evidence = any((a_result["flag"], b_result["flag"], c_result.get("contextual_flag", False) and c_result.get("available", False)))
+
+    # Missing checks cannot count as negative evidence. Keep High Risk when the
+    # completed checks already support it; otherwise incomplete analysis is Caution.
+    if status != "complete" and verdict != "High Risk":
+        verdict = "Caution"
+
+    verdict_reason = (
+        "incomplete_analysis" if status != "complete" and not has_risk_evidence
+        else "risk_signals" if has_risk_evidence
+        else "no_risk_signals"
     )
 
     return {
         "verdict": verdict,
         "structural": a_result,
         "technical": b_result,
-        "contextual": c_result
+        "contextual": c_result,
+        "coverage": {"status": status, "completed": completed, "unavailable": unavailable},
+        "verdict_reason": verdict_reason
     }

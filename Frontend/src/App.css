@@ -278,6 +278,23 @@ input[type="url"]:focus {
   line-height: 1.5;
 }
 
+.coverage-note {
+  margin-top: 14px;
+  padding: 11px 13px;
+  border-radius: 9px;
+  color: #344054;
+  background: #ecfdf3;
+  font-size: 0.84rem;
+  line-height: 1.5;
+}
+
+.coverage-partial,
+.coverage-insufficient {
+  background: #fffbeb;
+  color: #92400e;
+  border: 1px solid #fcd34d;
+}
+
 .signal-list {
   border: 1px solid #e5e7eb;
   border-radius: 12px;
@@ -316,6 +333,14 @@ input[type="url"]:focus {
   height: 9px;
   border-radius: 50%;
   display: inline-block;
+}
+
+.unknown-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+  background: #98a2b3;
 }
 
 .flag-dot {

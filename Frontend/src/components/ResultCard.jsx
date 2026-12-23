@@ -15,6 +15,9 @@ export default function ResultCard({ result }) {
   const contextual = result.contextual || {};
   const structural = result.structural || {};
   const technical = result.technical || {};
+  const coverage = result.coverage || { status: "complete", unavailable: [] };
+  const unavailable = coverage.unavailable || [];
+  const incompleteCaution = verdict === "Caution" && result.verdict_reason === "incomplete_analysis";
 
   const sections = [
     {
@@ -29,17 +32,17 @@ export default function ResultCard({ result }) {
     {
       key: "technical",
       title: "Technical signals",
-      flag: technical.flag,
+      flag: unavailable.includes("url") && !technical.text_signal?.flag ? null : technical.flag,
       details:
         technical.url_signal?.matched_fields?.length
           ? technical.url_signal.matched_fields.join(", ")
           : technical.text_signal?.note ||
-            "No strong technical red flags detected.",
+            (unavailable.includes("url") ? "URL could not be retrieved or checked." : "No strong technical red flags detected."),
     },
     {
       key: "contextual",
       title: "Contextual reasoning",
-      flag: contextual.contextual_flag,
+      flag: contextual.available === false ? null : contextual.contextual_flag,
       details:
   contextual.flags_triggered?.length ? (
     <ul className="reason-list">
@@ -47,6 +50,8 @@ export default function ResultCard({ result }) {
         <li key={index}>{reason}</li>
       ))}
     </ul>
+      ) : contextual.available === false ? (
+    contextual.error || "Contextual analysis could not be completed."
   ) : (
     "No significant contextual red flags detected."
   ),
@@ -56,11 +61,13 @@ export default function ResultCard({ result }) {
   return (
     <section className="result-card">
       <div className={`verdict ${verdictClass}`}>
-        <div className="verdict-icon">
+    <div className="verdict-icon">
           {verdict === "High Risk" ? "!" : verdict === "Caution" ? "?" : "✓"}
         </div>
         <div>
-          <div className="verdict-label">SCAMCHECK VERDICT</div>
+          <div className="verdict-label">
+            {incompleteCaution ? "INCOMPLETE ANALYSIS" : "SCAMCHECK VERDICT"}
+          </div>
           <h2>{verdict}</h2>
         </div>
       </div>
@@ -69,6 +76,14 @@ export default function ResultCard({ result }) {
         The verdict combines independent structural, technical and contextual
         signals.
       </p>
+
+      <div className={`coverage-note coverage-${coverage.status}`} role="status">
+        Analysis coverage: <b>{coverage.status || "partial"}</b>.
+        {unavailable.length > 0 && ` Could not complete: ${unavailable.join(", ")}.`}
+        {incompleteCaution && " Caution is due to incomplete analysis; no risk signal was detected in the checks that completed."}
+        {verdict === "Caution" && result.verdict_reason === "risk_signals" && " Caution is based on a detected risk signal."}
+        {coverage.status !== "complete" && " Treat this verdict as provisional and verify the opportunity independently."}
+      </div>
 
       <div className="signal-list">
         {sections.map((section) => (
@@ -80,7 +95,7 @@ export default function ResultCard({ result }) {
               }
             >
               <span>
-                <b className={section.flag ? "flag-dot" : "safe-dot"} />
+              <b className={section.flag === null ? "unknown-dot" : section.flag ? "flag-dot" : "safe-dot"} />
                 {section.title}
               </span>
               <span>{open === section.key ? "−" : "+"}</span>
