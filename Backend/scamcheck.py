@@ -155,6 +155,12 @@ def safe_get(url, timeout=8):
         allow_redirects=False,
         stream=True,
     )
+    # Status and headers are available without consuming the body. Preserve the
+    # real HTTP failure even when an error page is oversized or malformed.
+    if 300 <= response.status_code < 400 or response.status_code >= 400:
+        response.close()
+        return response
+
     try:
         _read_bounded_response(response)
     except Exception:
