@@ -5,7 +5,7 @@ from document_extraction import extract_document, MAX_FILE_BYTES
 from source_analysis import analyze_sources, SOURCE_TYPES, URL_SOURCE_TYPES
 import os
 from dotenv import load_dotenv
-from werkzeug.exceptions import RequestEntityTooLarge
+from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
 load_dotenv()
 
@@ -17,6 +17,17 @@ app.config["MAX_CONTENT_LENGTH"] = 42 * 1024 * 1024
 @app.errorhandler(RequestEntityTooLarge)
 def upload_too_large(_error):
     return jsonify({"error": "Upload request is too large. Upload up to five files, each no larger than 8 MB."}), 413
+
+
+@app.errorhandler(HTTPException)
+def json_http_error(error):
+    return jsonify({"error": error.description}), error.code
+
+
+@app.errorhandler(Exception)
+def json_unexpected_error(error):
+    app.logger.error("Unhandled ScamCheck API error: %s", error, exc_info=True)
+    return jsonify({"error": "The backend encountered an unexpected error. Please try again."}), 500
 
 
 @app.route("/extract", methods=["POST"])

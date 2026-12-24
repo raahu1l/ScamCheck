@@ -1,7 +1,10 @@
 """Temporary, in-memory extraction for supported opportunity documents."""
 
 from io import BytesIO
+import os
 from pathlib import PurePath
+import shutil
+import sys
 import zipfile
 
 import pymupdf as fitz
@@ -12,7 +15,9 @@ from PIL import Image, UnidentifiedImageError
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_EXTRACTED_CHARS = 20_000
 MAX_PDF_PAGES = 25
+MAX_OCR_PDF_PAGES = 10
 MAX_IMAGE_PIXELS = 40_000_000
+OCR_TIMEOUT_SECONDS = 15
 
 SUPPORTED_TYPES = {
     ".pdf": {"application/pdf"},
@@ -91,14 +96,65 @@ def _image_from_bytes(data, expected_format=None):
         raise ExtractionError("The image is corrupted or unreadable.") from exc
 
 
+def _configure_tesseract(pytesseract):
+    """Find Tesseract from explicit configuration, PATH, or common Windows locations."""
+    explicit_command = os.environ.get("TESSERACT_CMD", "").strip()
+    if explicit_command:
+        pytesseract.pytesseract.tesseract_cmd = explicit_command
+        return explicit_command
+
+    path_command = shutil.which("tesseract")
+    if path_command:
+        pytesseract.pytesseract.tesseract_cmd = path_command
+        return path_command
+
+    if sys.platform == "win32":
+        install_dirs = [
+            os.environ.get("TESSERACT_INSTALL_DIR", "").strip(),
+            os.environ.get("ProgramFiles", ""),
+            os.environ.get("ProgramFiles(x86)", ""),
+        ]
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            install_dirs.append(os.path.join(local_app_data, "Programs", "Tesseract-OCR"))
+
+        for install_dir in install_dirs:
+            if not install_dir:
+                continue
+            candidate = os.path.join(install_dir, "tesseract.exe")
+            if os.path.isfile(candidate):
+                pytesseract.pytesseract.tesseract_cmd = candidate
+                return candidate
+
+    return None
+
+
 def _run_ocr(image):
     try:
         import pytesseract
-        return pytesseract.image_to_string(image)
+        if not _configure_tesseract(pytesseract):
+            raise ExtractionError(
+                "Tesseract OCR executable was not found. Install Tesseract and add it to PATH, "
+                "set TESSERACT_CMD to the executable path, or set TESSERACT_INSTALL_DIR to its folder."
+            )
+        return pytesseract.image_to_string(image, timeout=OCR_TIMEOUT_SECONDS)
     except ImportError as exc:
         raise ExtractionError("OCR is unavailable because its Python package is not installed.") from exc
+    except ExtractionError:
+        raise
+    except pytesseract.TesseractNotFoundError as exc:
+        raise ExtractionError(
+            "Tesseract OCR executable was not found. Install Tesseract OCR and ensure it is on PATH, "
+            "or set TESSERACT_CMD to its executable path."
+        ) from exc
+    except RuntimeError as exc:
+        if "Tesseract process timeout" not in str(exc):
+            raise ExtractionError("Tesseract OCR could not process this image. Check the image and OCR runtime.") from exc
+        raise ExtractionError(
+            f"OCR took longer than {OCR_TIMEOUT_SECONDS} seconds. Try a smaller, clearer image."
+        ) from exc
     except Exception as exc:
-        raise ExtractionError("OCR could not read this file. Check that Tesseract OCR is installed.") from exc
+        raise ExtractionError("Tesseract OCR could not process this image. Check the image and OCR runtime.") from exc
 
 
 def _read_pdf(data):
@@ -117,6 +173,11 @@ def _read_pdf(data):
         text = "\n".join(page_text).strip()
         if len(text) >= 40:
             return text, False
+
+        if document.page_count > MAX_OCR_PDF_PAGES:
+            raise ExtractionError(
+                f"Scanned PDF OCR is limited to {MAX_OCR_PDF_PAGES} pages. This PDF has {document.page_count}."
+            )
 
         ocr_pages = []
         for page in document:

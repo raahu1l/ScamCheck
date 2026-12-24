@@ -1,4 +1,5 @@
 import io
+import os
 import unittest
 from unittest.mock import patch
 
@@ -71,6 +72,94 @@ class DocumentExtractionTests(unittest.TestCase):
         self.assertEqual(result["status"], "success")
         self.assertIn("Recognized JPG", result["text"])
 
+    def test_missing_tesseract_has_actionable_error(self):
+        with patch.dict("os.environ", {}, clear=True), patch("document_extraction.sys.platform", "linux"), patch(
+            "document_extraction.shutil.which", return_value=None
+        ), patch("document_extraction.os.path.isfile", return_value=False):
+            result = extraction.extract_document("scan.png", "image/png", make_image("PNG"))
+        self.assertEqual(result["status"], "error")
+        self.assertIn("Tesseract OCR executable was not found", result["error"])
+        self.assertIn("TESSERACT_CMD", result["error"])
+
+    def test_explicit_tesseract_command_takes_precedence(self):
+        import pytesseract
+
+        configured = r"C:\tools\tesseract.exe"
+        with patch.dict(os.environ, {"TESSERACT_CMD": configured}, clear=True), patch(
+            "document_extraction.shutil.which", return_value="from-path.exe"
+        ) as which, patch.object(pytesseract.pytesseract, "tesseract_cmd", "initial.exe"), patch.object(
+            pytesseract, "image_to_string", return_value="Recognized text"
+        ):
+            result = extraction.extract_document("scan.png", "image/png", make_image("PNG"))
+            self.assertEqual(pytesseract.pytesseract.tesseract_cmd, configured)
+        self.assertEqual(result["status"], "success")
+        which.assert_not_called()
+
+    def test_tesseract_is_found_on_path(self):
+        import pytesseract
+
+        path_command = r"C:\OCR\tesseract.exe"
+        with patch.dict(os.environ, {}, clear=True), patch("document_extraction.sys.platform", "linux"), patch(
+            "document_extraction.shutil.which", return_value=path_command
+        ), patch.object(pytesseract.pytesseract, "tesseract_cmd", "initial.exe"), patch.object(
+            pytesseract, "image_to_string", return_value="Recognized text"
+        ):
+            result = extraction.extract_document("scan.png", "image/png", make_image("PNG"))
+            self.assertEqual(pytesseract.pytesseract.tesseract_cmd, path_command)
+        self.assertEqual(result["status"], "success")
+
+    def test_windows_common_installation_path_is_supported(self):
+        import pytesseract
+
+        install_dir = r"C:\Program Files\Tesseract-OCR"
+        expected = os.path.join(install_dir, "tesseract.exe")
+        with patch.dict(os.environ, {"ProgramFiles": install_dir}, clear=True), patch(
+            "document_extraction.sys.platform", "win32"
+        ), patch("document_extraction.shutil.which", return_value=None), patch(
+            "document_extraction.os.path.isfile", side_effect=lambda candidate: candidate == expected
+        ), patch.object(pytesseract.pytesseract, "tesseract_cmd", "initial.exe"), patch.object(
+            pytesseract, "image_to_string", return_value="Recognized text"
+        ):
+            result = extraction.extract_document("scan.png", "image/png", make_image("PNG"))
+            self.assertEqual(pytesseract.pytesseract.tesseract_cmd, expected)
+        self.assertEqual(result["status"], "success")
+
+    def test_windows_install_directory_can_be_configured(self):
+        import pytesseract
+
+        install_dir = r"D:\OCR Runtime"
+        expected = os.path.join(install_dir, "tesseract.exe")
+        with patch.dict(os.environ, {"TESSERACT_INSTALL_DIR": install_dir}, clear=True), patch(
+            "document_extraction.sys.platform", "win32"
+        ), patch("document_extraction.shutil.which", return_value=None), patch(
+            "document_extraction.os.path.isfile", return_value=True
+        ), patch.object(pytesseract.pytesseract, "tesseract_cmd", "initial.exe"), patch.object(
+            pytesseract, "image_to_string", return_value="Recognized text"
+        ):
+            result = extraction.extract_document("scan.png", "image/png", make_image("PNG"))
+            self.assertEqual(pytesseract.pytesseract.tesseract_cmd, expected)
+        self.assertEqual(result["status"], "success")
+
+    def test_invalid_explicit_tesseract_command_fails_without_crashing(self):
+        import pytesseract
+
+        with patch.dict(os.environ, {"TESSERACT_CMD": r"C:\missing\tesseract.exe"}), patch.object(
+            pytesseract, "image_to_string", side_effect=pytesseract.TesseractNotFoundError()
+        ):
+            result = extraction.extract_document("scan.png", "image/png", make_image("PNG"))
+        self.assertEqual(result["status"], "error")
+        self.assertIn("Tesseract OCR executable was not found", result["error"])
+
+    def test_ocr_timeout_has_actionable_error(self):
+        import pytesseract
+
+        with patch.dict(os.environ, {"TESSERACT_CMD": r"C:\tools\tesseract.exe"}), patch.object(
+            pytesseract, "image_to_string", side_effect=RuntimeError("Tesseract process timeout")
+        ):
+            result = extraction.extract_document("scan.png", "image/png", make_image("PNG"))
+        self.assertEqual(result["status"], "error")
+        self.assertIn("OCR took longer", result["error"])
+
     def test_scanned_pdf_ocr_is_mocked(self):
         with patch.object(extraction, "_run_ocr", return_value="OCR from scanned page") as ocr:
             result = extraction.extract_document("scan.pdf", "application/pdf", make_pdf(""))
@@ -134,11 +223,17 @@ class DocumentExtractionTests(unittest.TestCase):
         self.assertEqual(response.get_json()["verdict"], "Caution")
         analyze.assert_called_once_with("text", content, "https://example.org/apply")
 
+    def test_unknown_api_route_returns_json_instead_of_html(self):
+        response = app.test_client().get("/extract/unknown")
+        self.assertEqual(response.status_code, 404)
+        self.assertTrue(response.is_json)
+        self.assertIn("URL was not found", response.get_json()["error"])
+
     def test_existing_text_and_url_are_analyzed_together_once(self):
         pasted = "Pasted posting details describe the internship role and eligibility."
         scraped = "Retrieved posting details from the application page include the review and application process."
         contextual = {"contextual_flag": False, "available": True, "flags_triggered": []}
-        with patch("scamcheck.scrape_generic_page", return_value=scraped), patch(
+        with patch("scamcheck.scrape_generic_page_result", return_value={"text": scraped, "error": None, "http_status": 200}), patch(
             "scamcheck.call_groq_contextual", return_value=contextual
         ) as groq_call:
             result = scamcheck.analyze_input(

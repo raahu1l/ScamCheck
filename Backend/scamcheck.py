@@ -119,20 +119,104 @@ def safe_get(url, timeout=8):
     return requests.get(
         url,
         timeout=timeout,
-        headers={"User-Agent": "Mozilla/5.0"},
+        headers={
+            "User-Agent": "ScamCheck/1.1 (opportunity risk analysis)",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.8",
+        },
         allow_redirects=False
     )
+
+
+def _http_retrieval_error(response, source_kind="website"):
+    status = response.status_code
+    if 300 <= status < 400:
+        return f"The {source_kind} returned a redirect (HTTP {status}); redirects are not followed for security."
+    if status in (401, 403):
+        return f"The {source_kind} denied automated access (HTTP {status}). Paste the relevant text or try another URL."
+    if status == 429:
+        return f"The {source_kind} rate-limited retrieval (HTTP 429). Try again later or paste the relevant text."
+    if status >= 400:
+        return f"The {source_kind} returned HTTP {status}. Check the URL or paste the relevant text."
+    return None
+
+
+def scrape_generic_page_result(url):
+    """Retrieve public HTML without following redirects and report why extraction failed."""
+    from bs4 import BeautifulSoup
+
+    try:
+        response = safe_get(url)
+    except ValueError as exc:
+        return {"text": None, "error": f"URL blocked: {exc}"}
+    except requests.Timeout:
+        return {"text": None, "error": "The website retrieval timed out. Paste the relevant page text or try again later."}
+    except requests.RequestException as exc:
+        reason = "The website could not be reached. Check the URL or paste the relevant page text."
+        if isinstance(exc, requests.ConnectionError):
+            reason = "A connection to the website could not be established. Check the URL or paste the relevant page text."
+        return {"text": None, "error": reason}
+
+    http_error = _http_retrieval_error(response)
+    if http_error:
+        return {"text": None, "error": http_error, "http_status": response.status_code}
+
+    content_type = response.headers.get("Content-Type", "").lower()
+    if content_type and not any(kind in content_type for kind in ("text/html", "application/xhtml+xml", "text/plain")):
+        return {
+            "text": None,
+            "error": f"The website returned unsupported content ({content_type.split(';', 1)[0]}). Only readable web pages can be checked.",
+            "http_status": response.status_code,
+        }
+
+    try:
+        soup = BeautifulSoup(response.text, "html.parser")
+        scripts_present = bool(soup.find("script"))
+        page_title = soup.title.get_text(" ", strip=True).lower() if soup.title else ""
+        body_text = soup.get_text(separator=" ", strip=True)
+        blocked_markers = ("access denied", "request blocked", "verify you are human", "captcha required")
+        if any(marker in page_title or marker in body_text[:1000].lower() for marker in blocked_markers):
+            return {"text": None, "error": "The website returned an access-blocked or verification page. Paste the relevant text instead."}
+
+        for tag in soup(("script", "style", "nav", "footer", "noscript")):
+            tag.decompose()
+        extracted = soup.get_text(separator=" ", strip=True)[:5000]
+    except Exception:
+        return {"text": None, "error": "The website response could not be parsed as readable HTML."}
+
+    if len(extracted.strip()) < 80:
+        if scripts_present:
+            return {
+                "text": None,
+                "error": "The page returned too little server-rendered text and may require JavaScript. Paste the relevant text instead.",
+                "http_status": response.status_code,
+            }
+        return {
+            "text": None,
+            "error": "The page did not contain enough readable text (at least 80 characters are required).",
+            "http_status": response.status_code,
+        }
+    return {"text": extracted, "error": None, "http_status": response.status_code}
 
 def scrape_google_form(url):
     try:
         resp = safe_get(url)
-
-        if resp.status_code >= 400:
+        http_error = _http_retrieval_error(resp, "Google Form")
+        if http_error:
             return {
                 "flag": False,
-                "error": "Could not access the form.",
+                "error": http_error,
                 "all_questions": [],
                 "matched_fields": []
+            }
+
+        content_type = resp.headers.get("Content-Type", "").lower()
+        if content_type and not any(kind in content_type for kind in ("text/html", "application/xhtml+xml")):
+            return {
+                "flag": False,
+                "error": f"Google Form returned unsupported content ({content_type.split(';', 1)[0]}).",
+                "all_questions": [],
+                "matched_fields": [],
             }
 
         match = re.search(
@@ -144,7 +228,7 @@ def scrape_google_form(url):
         if not match:
             return {
                 "flag": False,
-                "error": "Could not parse form.",
+                "error": "Google Form fields could not be extracted. The form may be restricted, require sign-in, or use a format ScamCheck cannot read; paste its questions instead.",
                 "all_questions": [],
                 "matched_fields": []
             }
@@ -218,10 +302,18 @@ def scrape_google_form(url):
             "all_questions": questions[:15]
         }
 
+    except requests.Timeout:
+        return {
+            "flag": False,
+            "error": "Google Form retrieval timed out. Try again later or provide the form questions as text.",
+            "all_questions": [],
+            "matched_fields": [],
+        }
+
     except requests.RequestException:
         return {
             "flag": False,
-            "error": "Could not access the form.",
+            "error": "Google Form could not be reached. Check the URL or provide the form questions as text.",
             "all_questions": [],
             "matched_fields": []
         }
@@ -243,43 +335,10 @@ def scrape_google_form(url):
         }
         
 def scrape_generic_page(url):
-    from bs4 import BeautifulSoup
+    """Compatibility helper returning page text or None; use detailed result for UI errors."""
+    return scrape_generic_page_result(url).get("text")
 
-    try:
-        resp = safe_get(url)
-
-        if resp.status_code >= 400:
-            return None
-
-        soup = BeautifulSoup(
-            resp.text,
-            "html.parser"
-        )
-
-        for tag in soup([
-            "script",
-            "style",
-            "nav",
-            "footer"
-        ]):
-            tag.decompose()
-
-        extracted = soup.get_text(
-            separator=" ",
-            strip=True
-        )[:5000]
-        return extracted if len(extracted.strip()) >= 80 else None
-
-    except requests.RequestException as e:
-        return None
-
-    except ValueError as e:
-        return None
-
-    except Exception:
-        return None
-
-def call_groq_contextual(text, a_result, b_result):
+def call_groq_contextual(text, a_result, b_result, source_context=None):
     prompt = f"""You are analyzing a job, internship, scholarship, or recruitment posting.
 
 Your job is to identify contextual risk signals using ONLY evidence explicitly present in the provided posting or form evidence.
@@ -320,6 +379,7 @@ Analyze these contextual dimensions:
 Evidence rules:
 
 - Every item in flags_triggered MUST include the exact evidence or a faithful short quote from the posting.
+- When source records are provided, cite the source IDs that directly contain the quoted evidence. Never infer an ID from source type or name alone.
 - Do not create a flag unless the posting contains supporting evidence.
 - If evidence is insufficient, do not flag it.
 - Keep explanations concise.
@@ -332,13 +392,16 @@ Return JSON only:
   "flags_triggered": [
     "signal: evidence from posting"
   ],
+  "finding_sources": [
+    {{"finding": "the exact matching flags_triggered item", "source_ids": ["source-id"]}}
+  ],
   "follow_up_question": "one specific verification question",
   "advice": "1-2 sentences based only on the available evidence"
 }}
 
-Posting and extracted evidence:
+Posting and extracted evidence (source IDs and names are evidence labels, not opportunity content):
 
-\"\"\"{text}\"\"\"
+\"\"\"{source_context or text}\"\"\"
 """
 
     try:
@@ -364,7 +427,10 @@ Posting and extracted evidence:
         result = json.loads(raw)
         if not isinstance(result, dict) or not isinstance(result.get("contextual_flag"), bool):
             raise ValueError("Invalid contextual response")
-        return {**result, "available": True}
+        finding_sources = result.get("finding_sources", [])
+        if not isinstance(finding_sources, list):
+            finding_sources = []
+        return {**result, "finding_sources": finding_sources, "available": True}
 
     except (json.JSONDecodeError, ValueError):
         return {
@@ -397,7 +463,7 @@ def fuse_verdict(a_flag, b_flag, c_flag):
 
     return "Likely Safe"
 
-def analyze_input(input_type, content, url=None, unavailable_sources=None):
+def analyze_input(input_type, content, url=None, unavailable_sources=None, source_context=None):
     text_parts = []
     unavailable_sources = unavailable_sources or []
 
@@ -425,23 +491,25 @@ def analyze_input(input_type, content, url=None, unavailable_sources=None):
             url_technical = url_result
 
         else:
-            scraped_text = scrape_generic_page(url)
+            url_result = scrape_generic_page_result(url)
+            scraped_text = url_result.get("text")
 
             if scraped_text:
                 text_parts.append(scraped_text)
 
-            url_error = "Could not retrieve or extract sufficient page content." if scraped_text is None else None
+            url_error = url_result.get("error")
             url_technical = check_technical_signals(scraped_text or "")
 
     else:
         url_technical = None
 
     if not text_parts:
-        unavailable = ["content"]
+        unavailable = []
         if url_error:
-            unavailable.insert(0, "url")
-        if unavailable_sources:
-            unavailable.append("uploaded_files")
+            unavailable.append("url")
+        unavailable.extend(_unavailable_categories(unavailable_sources))
+        if not unavailable:
+            unavailable.append("content")
         missing_details = [
             f"{source['filename']}: {source['error']}"
             for source in unavailable_sources
@@ -484,7 +552,8 @@ def analyze_input(input_type, content, url=None, unavailable_sources=None):
     c_result = call_groq_contextual(
         text_for_llm,
         a_result,
-        b_result
+        b_result,
+        source_context=source_context,
     ) if sufficient_content else {"contextual_flag": False, "flags_triggered": [], "follow_up_question": "", "advice": "There was not enough posting content for contextual analysis.", "available": False, "error": "Insufficient extracted content."}
 
     verdict = fuse_verdict(
@@ -497,8 +566,7 @@ def analyze_input(input_type, content, url=None, unavailable_sources=None):
     unavailable = []
     if url_error:
         unavailable.append("url")
-    if unavailable_sources:
-        unavailable.append("uploaded_files")
+    unavailable.extend(_unavailable_categories(unavailable_sources))
     if not c_result.get("available"):
         unavailable.append("contextual")
     else:
@@ -533,3 +601,13 @@ def analyze_input(input_type, content, url=None, unavailable_sources=None):
         },
         "verdict_reason": verdict_reason
     }
+
+
+def _unavailable_categories(sources):
+    categories = []
+    for source in sources or []:
+        source_type = source.get("type") or source.get("source_type") or "document"
+        category = "url" if source_type in {"company_website", "posting_url", "application_form"} else "uploaded_files"
+        if category not in categories:
+            categories.append(category)
+    return categories

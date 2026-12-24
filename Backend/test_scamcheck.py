@@ -87,7 +87,7 @@ class AnalysisReliabilityTests(unittest.TestCase):
         self.assertEqual(result["verdict_reason"], "risk_signals")
 
     def test_url_failure_with_no_warning_is_incomplete_caution(self):
-        with patch.object(scamcheck, "scrape_generic_page", return_value=None):
+        with patch.object(scamcheck, "scrape_generic_page_result", return_value={"text": None, "error": "The website denied access (HTTP 403)."}):
             result = scamcheck.analyze_input(
                 "text",
                 "A detailed opportunity with responsibilities, qualifications, "
@@ -102,7 +102,7 @@ class AnalysisReliabilityTests(unittest.TestCase):
         self.assertEqual(self.groq_create.call_count, 1)
 
     def test_url_failure_preserves_high_risk_from_collected_signals(self):
-        with patch.object(scamcheck, "scrape_generic_page", return_value=None):
+        with patch.object(scamcheck, "scrape_generic_page_result", return_value={"text": None, "error": "The website denied access (HTTP 403)."}):
             result = scamcheck.analyze_input(
                 "text",
                 "Welcome letter. Selected for the internship program. Batch code ABC. "
@@ -141,15 +141,16 @@ class AnalysisReliabilityTests(unittest.TestCase):
         self.groq_create.assert_not_called()
 
     def test_failed_url_with_empty_input_does_not_return_safe_verdict(self):
-        with patch.object(scamcheck, "scrape_generic_page", return_value=None):
+        with patch.object(scamcheck, "scrape_generic_page_result", return_value={"text": None, "error": "The website denied access (HTTP 403)."}):
             result = scamcheck.analyze_input(
                 "text", "", "https://example.org/apply"
             )
 
         self.assertNotIn("Likely Safe", result.values())
-        self.assertIn("Could not retrieve", result["error"])
+        self.assertIn("HTTP 403", result["error"])
         self.assertEqual(result["coverage"]["status"], "insufficient")
         self.assertIn("url", result["coverage"]["unavailable"])
+        self.assertNotIn("uploaded_files", result["coverage"]["unavailable"])
 
 
 if __name__ == "__main__":

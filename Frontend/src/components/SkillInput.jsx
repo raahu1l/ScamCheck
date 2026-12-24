@@ -12,7 +12,7 @@ const defaultLinks = () => [
   { id: "application-link", type: "application_form", name: "", url: "", removable: false },
 ];
 
-export default function SkillInput({ onAnalyze, loading, onClear, documents, extracting, onFilesSelected, onRemoveFile }) {
+export default function SkillInput({ onAnalyze, loading, onClear, documents, extracting, onFilesSelected, onRemoveFile, pendingPartial, onAcceptPartial, onRemoveFailedSources }) {
   const [content, setContent] = useState("");
   const [links, setLinks] = useState(defaultLinks);
   const [inputError, setInputError] = useState("");
@@ -65,7 +65,7 @@ export default function SkillInput({ onAnalyze, loading, onClear, documents, ext
       setInputError("Submit up to 12 sources at a time. Remove a source before continuing.");
       return;
     }
-    onAnalyze(sources);
+    onAnalyze(sources, continueWithPartial);
   };
 
   const updateLink = (id, key, value) => {
@@ -92,6 +92,19 @@ export default function SkillInput({ onAnalyze, loading, onClear, documents, ext
     setLinks(defaultLinks());
     setInputError("");
     onClear();
+  };
+
+  const removeFailedSources = () => {
+    const failedIds = new Set((pendingPartial?.sources || [])
+      .filter((source) => source.status !== "complete")
+      .map((source) => source.id));
+    for (const document of documents) {
+      if (failedIds.has(document.id)) onRemoveFile(document.id);
+    }
+    setLinks((current) => current.map((link) => (
+      failedIds.has(link.id) ? { ...link, url: "" } : link
+    )).filter((link) => !link.removable || link.url.trim()));
+    onRemoveFailedSources();
   };
 
   const handleFileSelection = (event) => {
@@ -136,7 +149,7 @@ export default function SkillInput({ onAnalyze, loading, onClear, documents, ext
               </span>
               <span className="upload-copy">
                 <strong>Upload files</strong>
-                <small>PDF, DOCX, TXT, PNG, JPG - Up to 8 MB each</small>
+                <small>PDF, DOCX, TXT, PNG, JPG &middot; Up to 8 MB each</small>
               </span>
             </label>
             <input
@@ -256,6 +269,22 @@ export default function SkillInput({ onAnalyze, loading, onClear, documents, ext
           </button>
         </div>
       </div>
+
+      {pendingPartial && (
+        <div className="source-warning partial-review-warning" role="alert">
+          <strong>Some submitted sources could not be checked.</strong>
+          <ul>
+            {pendingPartial.sources.filter((source) => source.status !== "complete").map((source) => (
+              <li key={source.id}><b>{source.name}</b>: {source.error || "Unavailable."}</li>
+            ))}
+          </ul>
+          <p>Choose whether to continue with the sources that were available or remove the failed sources and review the remaining inputs again.</p>
+          <div className="partial-review-actions">
+            <button type="button" className="continue-partial-btn" onClick={onAcceptPartial}>Continue with available sources</button>
+            <button type="button" className="remove-failed-sources-btn" onClick={removeFailedSources}>Remove failed sources</button>
+          </div>
+        </div>
+      )}
 
       <div className="form-actions">
         {(content || links.some((link) => link.url) || documents.length > 0) && !loading && !extracting && (

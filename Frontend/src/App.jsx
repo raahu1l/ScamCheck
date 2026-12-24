@@ -1,4 +1,5 @@
 ﻿import { useState } from "react";
+import { useEffect, useRef } from "react";
 import "./App.css";
 import SkillInput from "./components/SkillInput";
 import ResultCard from "./components/ResultCard";
@@ -56,10 +57,27 @@ async function requestApiJson(url, options, operation) {
 
 function App() {
   const [result, setResult] = useState(null);
+  const [pendingPartial, setPendingPartial] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [documents, setDocuments] = useState([]);
   const [extracting, setExtracting] = useState(false);
+  const resultsRef = useRef(null);
+
+  useEffect(() => {
+    if (!result) return undefined;
+    let secondFrame;
+    const firstFrame = window.requestAnimationFrame(() => {
+      secondFrame = window.requestAnimationFrame(() => {
+        const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+        resultsRef.current?.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(firstFrame);
+      if (secondFrame !== undefined) window.cancelAnimationFrame(secondFrame);
+    };
+  }, [result]);
 
   const extractFiles = async (fileList) => {
     const selected = Array.from(fileList);
@@ -73,6 +91,7 @@ function App() {
     setDocuments((current) => [...current, ...entries]);
     setError("");
     setResult(null);
+    setPendingPartial(null);
     setExtracting(true);
 
     try {
@@ -112,7 +131,7 @@ function App() {
     }
   };
 
-  const analyze = async (sources) => {
+  const analyze = async (sources, userContinued = false) => {
     const hasUsableSource = sources.some((source) => (
       source.status !== "error" && (source.content?.trim() || source.url?.trim())
     ));
@@ -124,6 +143,7 @@ function App() {
     setLoading(true);
     setError("");
     setResult(null);
+    setPendingPartial(null);
 
     try {
       const data = await requestApiJson(API_URL, {
@@ -139,7 +159,14 @@ function App() {
         throw new Error(data.error || "Analysis failed.");
       }
 
-      setResult(data);
+      const failedSources = (data.sources || []).filter((source) => source.status !== "complete");
+      const failedUrlSources = failedSources.filter((source) => ["company_website", "posting_url", "application_form"].includes(source.type));
+      const unconfirmedFileFailure = failedSources.some((source) => source.type === "document") && !userContinued;
+      if (failedSources.length && (failedUrlSources.length || unconfirmedFileFailure)) {
+        setPendingPartial(data);
+      } else {
+        setResult(data);
+      }
     } catch (err) {
       setError(err.message);
     } finally {
@@ -178,14 +205,24 @@ function App() {
           onRemoveFile={(id) => setDocuments((current) => current.filter((file) => file.id !== id))}
           onClear={() => {
             setResult(null);
+            setPendingPartial(null);
             setError("");
             setDocuments([]);
+          }}
+          pendingPartial={pendingPartial}
+          onAcceptPartial={() => {
+            setResult(pendingPartial);
+            setPendingPartial(null);
+          }}
+          onRemoveFailedSources={() => {
+            setPendingPartial(null);
+            setResult(null);
           }}
         />
 
         {error && <div className="error-box">{error}</div>}
 
-        {result && <ResultCard result={result} />}
+        {result && <div className="results-anchor" ref={resultsRef}><ResultCard result={result} /></div>}
       </main>
 
       <footer>

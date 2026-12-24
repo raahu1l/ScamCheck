@@ -29,7 +29,7 @@ class UnifiedAnalysisTests(unittest.TestCase):
             "scamcheck.call_groq_contextual",
             return_value={"contextual_flag": False, "flags_triggered": [], "available": True},
         )
-        self.groq.start()
+        self.groq_mock = self.groq.start()
         self.addCleanup(self.groq.stop)
 
     def analyze(self, sources):
@@ -39,6 +39,9 @@ class UnifiedAnalysisTests(unittest.TestCase):
         result = self.analyze([source("text-1", "Pasted opportunity", LONG_TEXT, "pasted_text")]).get_json()
         self.assertEqual(result["coverage"]["status"], "complete")
         self.assertEqual(result["sources"][0]["type"], "pasted_text")
+        self.assertIn("text-1", self.groq_mock.call_args.kwargs["source_context"])
+        self.assertEqual(result["sources"][0]["extraction_status"], "complete")
+        self.assertEqual(result["sources"][0]["analysis_status"], "complete")
 
     def test_one_document_only(self):
         result = self.analyze([source("doc-1", "posting.txt", LONG_TEXT)]).get_json()
@@ -54,7 +57,7 @@ class UnifiedAnalysisTests(unittest.TestCase):
         self.assertIn(result["verdict"], {"Likely Safe", "Caution", "High Risk"})
 
     def test_website_only(self):
-        with patch.object(source_analysis, "scrape_generic_page", return_value=LONG_TEXT):
+        with patch.object(source_analysis, "scrape_generic_page_result", return_value={"text": LONG_TEXT, "error": None, "http_status": 200}):
             result = self.analyze([{
                 "id": "site-1", "name": "Organization site", "type": "company_website",
                 "url": "https://example.org/careers", "status": "ready",
@@ -77,7 +80,7 @@ class UnifiedAnalysisTests(unittest.TestCase):
         self.assertEqual(result["sources"][0]["type"], "application_form")
 
     def test_document_plus_website(self):
-        with patch.object(source_analysis, "scrape_generic_page", return_value=LONG_TEXT):
+        with patch.object(source_analysis, "scrape_generic_page_result", return_value={"text": LONG_TEXT, "error": None, "http_status": 200}):
             result = self.analyze([
                 source("doc-1", "posting.txt", LONG_TEXT),
                 {"id": "site-1", "name": "Company site", "type": "company_website", "url": "https://example.org", "status": "ready"},
@@ -97,7 +100,7 @@ class UnifiedAnalysisTests(unittest.TestCase):
 
     def test_text_document_and_multiple_links_are_analyzed_together(self):
         page = "The organization provides mentorship, a technical interview, a defined schedule, and an official application process."
-        with patch.object(source_analysis, "scrape_generic_page", return_value=page), patch.object(
+        with patch.object(source_analysis, "scrape_generic_page_result", return_value={"text": page, "error": None, "http_status": 200}), patch.object(
             source_analysis, "scrape_google_form", return_value={
                 "all_questions": ["What is your experience and education?"], "matched_fields": [], "flag": False,
             }
@@ -121,6 +124,7 @@ class UnifiedAnalysisTests(unittest.TestCase):
         self.assertEqual(result["coverage"]["status"], "partial")
         self.assertEqual(result["coverage"]["unavailable_sources"][0]["filename"], "broken.pdf")
         self.assertEqual(result["sources"][1]["error"], "PDF unreadable.")
+        self.assertEqual(result["coverage"]["unavailable"], ["uploaded_files"])
 
     def test_all_sources_failing_is_blocked(self):
         response = self.analyze([
@@ -129,6 +133,106 @@ class UnifiedAnalysisTests(unittest.TestCase):
         ])
         self.assertEqual(response.status_code, 400)
         self.assertIn("No usable evidence", response.get_json()["error"])
+        self.assertEqual(response.get_json()["coverage"]["unavailable"], ["uploaded_files", "url"])
+
+    def test_all_failed_urls_are_not_reported_as_uploaded_files(self):
+        response = self.analyze([{
+            "id": "site", "name": "Company website", "type": "company_website",
+            "url": "https://example.org", "status": "error", "error": "HTTP 403",
+        }])
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.get_json()["coverage"]["unavailable"], ["url"])
+        self.assertEqual(response.get_json()["coverage"]["unavailable_sources"][0]["type"], "company_website")
+
+    def test_failed_website_has_specific_reason_and_url_coverage_only(self):
+        with patch.object(source_analysis, "scrape_generic_page_result", return_value={
+            "text": None,
+            "error": "The website denied automated access (HTTP 403). Paste text or try another URL.",
+            "http_status": 403,
+        }):
+            result = self.analyze([
+                source("text", "Pasted text", LONG_TEXT, "pasted_text"),
+                {"id": "website", "name": "Company website", "type": "company_website", "url": "https://example.org", "status": "ready"},
+            ]).get_json()
+        self.assertEqual(result["coverage"]["status"], "partial")
+        self.assertIn("url", result["coverage"]["unavailable"])
+        self.assertNotIn("uploaded_files", result["coverage"]["unavailable"])
+        self.assertEqual(result["coverage"]["unavailable_sources"][0]["type"], "company_website")
+        self.assertIn("HTTP 403", result["sources"][1]["error"])
+        self.assertFalse(result["sources"][1]["content_available"])
+
+    def test_contextual_finding_is_not_attributed_to_unmatched_sources(self):
+        self.groq.stop()
+        groq = patch("scamcheck.call_groq_contextual", return_value={
+            "contextual_flag": True,
+            "flags_triggered": ["payment request: applicants must pay a fee"],
+            "finding_sources": [{"finding": "payment request: applicants must pay a fee", "source_ids": ["doc"]}],
+            "available": True,
+        })
+        groq.start()
+        self.addCleanup(groq.stop)
+        result = self.analyze([source("doc", "Offer", LONG_TEXT)]).get_json()
+        attribution = result["contextual"]["finding_attributions"][0]
+        self.assertEqual(attribution["attribution_status"], "unverified")
+        self.assertEqual(attribution["source_ids"], [])
+        self.assertEqual(attribution["candidate_source_ids"], ["doc"])
+
+    def test_contextual_finding_is_verified_to_the_exact_source(self):
+        self.groq.stop()
+        groq = patch("scamcheck.call_groq_contextual", return_value={
+            "contextual_flag": True,
+            "flags_triggered": ["urgency: register within 24 hours"],
+            "finding_sources": [{"finding": "urgency: register within 24 hours", "source_ids": ["offer-id"]}],
+            "available": True,
+        })
+        groq.start()
+        self.addCleanup(groq.stop)
+        result = self.analyze([source("offer-id", "01_suspicious_offer.txt", "Please register within 24 hours. " + LONG_TEXT)]).get_json()
+        attribution = result["contextual"]["finding_attributions"][0]
+        self.assertEqual(attribution["attribution_status"], "verified")
+        self.assertEqual(attribution["source_ids"], ["offer-id"])
+        self.assertEqual(result["sources"][0]["name"], "01_suspicious_offer.txt")
+
+    def test_txt_docx_stipend_duration_and_payment_conflicts_keep_source_evidence(self):
+        offer = (
+            "Stipend: ₹18,000/month. Duration: 3 months. "
+            "A registration fee of ₹1,599 is required. " + LONG_TEXT
+        )
+        supporting_doc = (
+            "Stipend: ₹25,000/month. Duration: 6 months. "
+            "No registration fee is required. " + LONG_TEXT
+        )
+        result = self.analyze([
+            source("offer-txt-id", "01_suspicious_offer.txt", offer),
+            source("details-docx-id", "03_conflicting_details.docx", supporting_doc),
+        ]).get_json()
+        contradictions = {item["type"]: item for item in result["contradictions"]}
+        self.assertEqual(set(contradictions), {"stipend_or_salary", "duration", "payment_policy"})
+
+        stipend_values = {item["value"]: item["source_ids"] for item in contradictions["stipend_or_salary"]["values"]}
+        self.assertIn("₹18,000/month", stipend_values)
+        self.assertIn("₹25,000/month", stipend_values)
+        self.assertEqual(stipend_values["₹18,000/month"], ["offer-txt-id"])
+        self.assertEqual(stipend_values["₹25,000/month"], ["details-docx-id"])
+
+        duration_values = {item["value"]: item["source_ids"] for item in contradictions["duration"]["values"]}
+        self.assertEqual(duration_values["3 months"], ["offer-txt-id"])
+        self.assertEqual(duration_values["6 months"], ["details-docx-id"])
+
+        payment_values = {item["source_ids"][0]: item["value"] for item in contradictions["payment_policy"]["values"]}
+        self.assertIn("₹1,599", payment_values["offer-txt-id"])
+        self.assertIn("No registration fee", payment_values["details-docx-id"])
+        self.assertTrue(all(item["source_ids"] for item in contradictions["payment_policy"]["values"]))
+
+    def test_finding_value_can_have_multiple_supporting_source_ids(self):
+        result = self.analyze([
+            source("offer", "Offer.txt", "Stipend: ₹18,000/month. " + LONG_TEXT),
+            source("copy", "Copy.docx", "Stipend: ₹18,000/month. " + LONG_TEXT),
+            source("terms", "Terms.docx", "Stipend: ₹25,000/month. " + LONG_TEXT),
+        ]).get_json()
+        stipend = next(item for item in result["contradictions"] if item["type"] == "stipend_or_salary")
+        shared_value = next(item for item in stipend["values"] if item["value"] == "₹18,000/month")
+        self.assertEqual(shared_value["source_ids"], ["offer", "copy"])
 
     def test_conflicting_stipends_are_reported(self):
         result = self.analyze([

@@ -116,7 +116,7 @@ class PartialUploadAnalysisTests(unittest.TestCase):
     def test_failed_file_with_usable_url_can_continue_as_partial(self):
         source_errors = [{"filename": "broken.pdf", "error": "PDF could not be read."}]
         page_text = "A detailed opportunity page describes the role, eligibility, interview, schedule, mentoring, and application process."
-        with patch.object(scamcheck, "scrape_generic_page", return_value=page_text):
+        with patch.object(scamcheck, "scrape_generic_page_result", return_value={"text": page_text, "error": None, "http_status": 200}):
             response = self.analyze(url="https://example.org/opportunity", unavailable_sources=source_errors)
         result = response.get_json()
         self.assertEqual(response.status_code, 200)

@@ -8,7 +8,7 @@ from scamcheck import (
     check_structural_pattern,
     check_technical_signals,
     fuse_verdict,
-    scrape_generic_page,
+    scrape_generic_page_result,
     scrape_google_form,
     SCAM_TEMPLATE_MARKERS,
 )
@@ -21,6 +21,7 @@ SOURCE_TYPES = {
     "posting_url",
     "application_form",
 }
+
 URL_SOURCE_TYPES = {"company_website", "posting_url", "application_form"}
 
 
@@ -48,6 +49,11 @@ FACT_PATTERNS = {
         r"(?:\s*(?:per|/)\s*(?:month|mo|year|annum))?)",
         re.IGNORECASE,
     ),
+    "duration": re.compile(
+        r"\b(?:internship\s+)?duration\b\s*(?:is|of|:|-|will be)?\s*"
+        r"(\d{1,2}\s*(?:weeks?|months?|years?)|\d{1,2}\s*(?:-|to)\s*\d{1,2}\s*(?:weeks?|months?|years?))",
+        re.IGNORECASE,
+    ),
     "role": re.compile(
         r"\b(?:job title|role|position)\b\s*(?:is|:|-)\s*([^\n.;]{2,70})",
         re.IGNORECASE,
@@ -64,8 +70,20 @@ FACT_PATTERNS = {
     ),
 }
 
+# Re-declare the stipend matcher with the rupee code point represented portably.
+FACT_PATTERNS["stipend_or_salary"] = re.compile(
+    r"\b(?:stipend|salary|compensation|monthly pay)\b\s*(?:amount\s*)?(?:is|of|:|-)?\s*"
+    r"((?:(?:\u20b9|rs\.?|inr|usd|\$)\s*)?\d[\d,]*(?:\s*(?:-|to)\s*(?:(?:\u20b9|rs\.?|inr|usd|\$)\s*)?\d[\d,]*)?"
+    r"(?:\s*(?:per|/)\s*(?:month|mo|year|annum))?)",
+    re.IGNORECASE,
+)
+
 PAYMENT_REQUEST = re.compile(
-    r"\b(?:pay|payment required|fee required|registration fee required|application fee required|joining fee required)\b[^\n.;]{0,70}",
+    r"(?:\b(?:must|need to|have to|are required to)\s+pay\b[^\n.;]{0,70}"
+    r"|\bpay\b[^\n.;]{0,70}\b(?:fee|fees|registration|application|joining)\b[^\n.;]{0,30}"
+    r"|\b(?:registration|application|joining)\s+fee\b[^\n.;]{0,45}\b(?:required|payable|charged|must be paid)\b"
+    r"|\b(?:registration|application|joining)\s+fee\b[^\n.;]{0,30}(?:\u20b9|rs\.?|inr|\$)\s*\d[\d,]*"
+    r"|(?:\u20b9|rs\.?|inr|\$)\s*\d[\d,]*[^\n.;]{0,30}\b(?:registration|application|joining)\s+fee\b)",
     re.IGNORECASE,
 )
 PAYMENT_DENIAL = re.compile(
@@ -138,7 +156,11 @@ def detect_source_contradictions(sources):
             "type": field,
             "description": f"Sources state different {field.replace('_', ' ')} information.",
             "values": [
-                {"value": group[0]["value"], "source_ids": list(dict.fromkeys(f["source_id"] for f in group))}
+                {
+                    "value": group[0]["value"],
+                    "evidence": group[0]["evidence"],
+                    "source_ids": list(dict.fromkeys(f["source_id"] for f in group)),
+                }
                 for group in unique_values.values()
             ],
             "source_ids": list(dict.fromkeys(fact["source_id"] for fact in facts)),
@@ -168,8 +190,8 @@ def detect_source_contradictions(sources):
                 "type": "payment_policy",
                 "description": "One source requests payment while another explicitly says no payment is required.",
                 "values": [
-                    {"value": "payment requested", "source_ids": [request_source["id"]]},
-                    {"value": "payment denied", "source_ids": [denial_source["id"]]},
+                    {"value": request_evidence, "evidence": request_evidence, "source_ids": [request_source["id"]]},
+                    {"value": denial_evidence, "evidence": denial_evidence, "source_ids": [denial_source["id"]]},
                 ],
                 "source_ids": [request_source["id"], denial_source["id"]],
                 "evidence": [request_evidence, denial_evidence],
@@ -178,6 +200,12 @@ def detect_source_contradictions(sources):
 
 
 def _attribute_contextual_findings(sources, contextual):
+    attributions = []
+    model_attributions = {
+        item.get("finding"): item.get("source_ids", [])
+        for item in contextual.get("finding_sources", [])
+        if isinstance(item, dict) and isinstance(item.get("source_ids", []), list)
+    }
     for reason in contextual.get("flags_triggered", []):
         evidence = reason.split(":", 1)[-1].strip().strip('"\'')
         normalized = _canonical_text(evidence)
@@ -185,20 +213,12 @@ def _attribute_contextual_findings(sources, contextual):
             source for source in sources
             if source["status"] == "complete" and normalized and normalized in _canonical_text(source.get("content", ""))
         ]
-        if not matched_sources:
-            tokens = {token for token in re.findall(r"[a-z0-9]+", normalized) if len(token) > 3}
-            scores = []
-            for source in sources:
-                if source["status"] != "complete" or not tokens:
-                    continue
-                source_tokens = set(re.findall(r"[a-z0-9]+", _canonical_text(source.get("content", ""))))
-                scores.append((len(tokens & source_tokens) / len(tokens), source))
-            if scores:
-                best = max(score for score, _source in scores)
-                if best >= 0.5:
-                    matched_sources = [source for score, source in scores if score == best]
-                else:
-                    matched_sources = [source for source in sources if source["status"] == "complete"]
+        candidate_ids = [
+            source_id for source_id in model_attributions.get(reason, [])
+            if isinstance(source_id, str) and any(
+                source["id"] == source_id and source["status"] == "complete" for source in sources
+            )
+        ]
         for source in matched_sources:
             source["findings"].append({
                 "check": "contextual",
@@ -206,6 +226,13 @@ def _attribute_contextual_findings(sources, contextual):
                 "evidence": evidence,
                 "source_ids": [source["id"]],
             })
+        attributions.append({
+            "finding": reason,
+            "source_ids": [source["id"] for source in matched_sources],
+            "candidate_source_ids": candidate_ids if not matched_sources else [],
+            "attribution_status": "verified" if matched_sources else "unverified",
+        })
+    contextual["finding_attributions"] = attributions
 
 
 def analyze_sources(request_sources, legacy_content="", legacy_url=None, unavailable_sources=None):
@@ -238,6 +265,10 @@ def analyze_sources(request_sources, legacy_content="", legacy_url=None, unavail
             "status": "unavailable",
             "content": "",
             "findings": [],
+            "content_available": False,
+            "content_length": 0,
+            "extraction_status": "unavailable",
+            "analysis_status": "not_started",
         }
         error = item.get("error")
         if item.get("status") == "error" or source_type not in SOURCE_TYPES:
@@ -261,9 +292,10 @@ def analyze_sources(request_sources, legacy_content="", legacy_url=None, unavail
                     technical_signal = {"flag": True, "matched_fields": form["matched_fields"]}
                     source["form_findings"] = form["matched_fields"]
             else:
-                page_text = scrape_generic_page(source_url)
+                page_result = scrape_generic_page_result(source_url)
+                page_text = page_result.get("text")
                 if not page_text:
-                    source["error"] = "Could not retrieve or extract sufficient page content."
+                    source["error"] = page_result.get("error") or "The page did not contain enough readable text."
                     sources.append(source)
                     continue
                 source["content"] = page_text
@@ -276,6 +308,9 @@ def analyze_sources(request_sources, legacy_content="", legacy_url=None, unavail
             continue
 
         source["status"] = "complete"
+        source["content_available"] = True
+        source["content_length"] = len(source["content"])
+        source["extraction_status"] = "complete"
         if technical_signal:
             source["technical_signal"] = technical_signal
             for matched in technical_signal.get("matched_fields", []):
@@ -297,10 +332,22 @@ def analyze_sources(request_sources, legacy_content="", legacy_url=None, unavail
 
     usable = [source for source in sources if source["status"] == "complete"]
     failed = [
-        {"filename": source["name"], "error": source.get("error", "Source unavailable.")}
+        {
+            "id": source["id"],
+            "filename": source["name"],
+            "name": source["name"],
+            "type": source["type"],
+            "error": source.get("error", "Source unavailable."),
+        }
         for source in sources if source["status"] != "complete"
     ]
     if not usable:
+        unavailable_checks = list(dict.fromkeys(
+            "url" if source["type"] in URL_SOURCE_TYPES else "uploaded_files"
+            for source in sources if source["status"] != "complete"
+        ))
+        if not unavailable_checks:
+            unavailable_checks = ["content"]
         return {
             "error": "No usable evidence could be extracted from the submitted sources. " + "; ".join(
                 f"{source['name']}: {source.get('error', 'Source unavailable.')}"
@@ -311,8 +358,9 @@ def analyze_sources(request_sources, legacy_content="", legacy_url=None, unavail
             "coverage": {
                 "status": "insufficient",
                 "completed": [],
-                "unavailable": ["sources"],
+                "unavailable": unavailable_checks,
                 "unavailable_sources": failed,
+                "source_count": len(sources),
             },
         }
 
@@ -320,7 +368,23 @@ def analyze_sources(request_sources, legacy_content="", legacy_url=None, unavail
     if len(combined_text) > 50_000:
         return {"error": "Combined source text is too large. Maximum is 50,000 characters.", "sources": sources}
 
-    result = analyze_input("multi-source", combined_text, unavailable_sources=failed)
+    unique_context = {}
+    for source in usable:
+        normalized = _canonical_text(source["content"])
+        entry = unique_context.setdefault(normalized, {"content": source["content"], "sources": []})
+        entry["sources"].append({"id": source["id"], "name": source["name"], "type": source["type"]})
+    contextual_source_text = "\n\n".join(
+        "Source records: " + ", ".join(
+            f"{item['id']} ({item['name']}; {item['type']})" for item in entry["sources"]
+        ) + "\nExact extracted content:\n" + entry["content"]
+        for entry in unique_context.values()
+    )
+    result = analyze_input(
+        "multi-source",
+        combined_text,
+        unavailable_sources=failed,
+        source_context=contextual_source_text,
+    )
     contradictions = detect_source_contradictions(usable)
     _attribute_contextual_findings(sources, result.get("contextual", {}))
 
@@ -333,6 +397,8 @@ def analyze_sources(request_sources, legacy_content="", legacy_url=None, unavail
 
     contextual = result.get("contextual", {})
     contextual_available_flag = bool(contextual.get("available") and contextual.get("contextual_flag"))
+    for source in usable:
+        source["analysis_status"] = "complete" if contextual.get("available") else "partial"
     contextual["cross_source_flag"] = bool(contradictions)
     combined_contextual_flag = contextual_available_flag or bool(contradictions)
     verdict = fuse_verdict(
