@@ -108,7 +108,7 @@ def _add_findings(source):
 
     technical = source.get("technical_signal") or check_technical_signals(text)
     if technical.get("flag") and not any(finding.get("check") == "technical" for finding in findings):
-        email = re.search(r"[\w\.-]+@[\w\.-]+", text)
+        email = re.search(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", text)
         findings.append({
             "check": "technical",
             "signal": "Generic contact email",

@@ -59,6 +59,110 @@ class AnalysisReliabilityTests(unittest.TestCase):
         self.assertEqual(result["coverage"]["status"], "complete")
         self.assertEqual(result["verdict_reason"], "risk_signals")
 
+    def test_contextual_flag_without_matching_submitted_evidence_is_ignored(self):
+        self.groq_create.return_value = groq_response(
+            True,
+            ["payment request: applicants must pay a 9,999 rupee security deposit"],
+        )
+        text = (
+            "A detailed opportunity description with responsibilities, qualifications, "
+            "duration, application steps, and a contact process. Applicants will be reviewed by the team."
+        )
+        result = scamcheck.analyze_input("text", text)
+
+        self.assertEqual(result["verdict"], "Likely Safe")
+        self.assertFalse(result["contextual"]["contextual_flag"])
+        self.assertEqual(result["contextual"]["flags_triggered"], [])
+        self.assertEqual(result["coverage"]["status"], "complete")
+
+    def test_contextual_flag_with_exact_submitted_evidence_is_preserved(self):
+        self.groq_create.return_value = groq_response(
+            True,
+            ["urgency: register within 24 hours"],
+        )
+        text = (
+            "Please register within 24 hours. A detailed opportunity description with "
+            "responsibilities, qualifications, duration, application steps, and a contact process."
+        )
+        result = scamcheck.analyze_input("text", text)
+
+        self.assertTrue(result["contextual"]["contextual_flag"])
+        self.assertEqual(result["contextual"]["flags_triggered"], ["urgency: register within 24 hours"])
+        self.assertEqual(result["verdict"], "Caution")
+
+    def test_scholarship_fee_evidence_is_a_warning(self):
+        self.groq_create.return_value = groq_response(
+            True,
+            ["payment request: applicants must pay a registration fee of INR 750"],
+        )
+        result = scamcheck.analyze_input(
+            "text",
+            "Scholarship applicants must pay a registration fee of INR 750 to reserve a place. "
+            "The program offers mentoring and a published selection schedule.",
+        )
+
+        self.assertEqual(result["verdict"], "Caution")
+        self.assertEqual(result["contextual"]["flags_triggered"], [
+            "payment request: applicants must pay a registration fee of INR 750"
+        ])
+
+    def test_referral_and_instant_selection_are_grounded_warnings(self):
+        scenarios = [
+            (
+                "Referral incentive",
+                "Refer two friends to receive a bonus after each registration.",
+                "referral incentive: refer two friends to receive a bonus",
+            ),
+            (
+                "Instant selection",
+                "You are selected immediately without an interview or assessment.",
+                "recruitment process: selected immediately without an interview or assessment",
+            ),
+        ]
+        for label, evidence, finding in scenarios:
+            with self.subTest(label=label):
+                self.groq_create.return_value = groq_response(True, [finding])
+                result = scamcheck.analyze_input(
+                    "text",
+                    evidence + " The opportunity includes a detailed role description and a contact process.",
+                )
+                self.assertEqual(result["verdict"], "Caution")
+                self.assertEqual(result["contextual"]["flags_triggered"], [finding])
+
+    def test_legitimate_gmail_contact_is_not_high_risk_by_itself(self):
+        result = scamcheck.analyze_input(
+            "text",
+            "A detailed internship with coding and testing duties and an interview process. "
+            "Questions may be sent to coordinator@gmail.com.",
+        )
+
+        self.assertEqual(result["verdict"], "Caution")
+        self.assertTrue(result["technical"]["flag"])
+        self.assertFalse(result["structural"]["flag"])
+        self.assertFalse(result["contextual"]["contextual_flag"])
+
+    def test_high_salary_without_other_warning_is_not_a_scam_signal(self):
+        result = scamcheck.analyze_input(
+            "text",
+            "The role pays a salary of INR 180,000 per month. Responsibilities include "
+            "leading a team, reviewing work, and reporting results. Applicants complete an interview.",
+        )
+
+        self.assertEqual(result["verdict"], "Likely Safe")
+        self.assertFalse(result["structural"]["flag"])
+        self.assertFalse(result["technical"]["flag"])
+
+    def test_urgent_but_legitimate_deadline_is_not_automatically_flagged(self):
+        result = scamcheck.analyze_input(
+            "text",
+            "Applications close on 30 June 2026. The posting lists role duties, eligibility, "
+            "an interview stage, and a contact process for questions.",
+        )
+
+        self.assertEqual(result["verdict"], "Likely Safe")
+        self.assertFalse(result["contextual"]["contextual_flag"])
+        self.assertEqual(result["contextual"]["flags_triggered"], [])
+
     def test_groq_failure_with_no_other_warning_is_incomplete_caution(self):
         self.groq_create.side_effect = RuntimeError("Groq unavailable")
         result = scamcheck.analyze_input(

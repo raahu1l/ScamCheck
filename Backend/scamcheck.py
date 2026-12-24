@@ -12,6 +12,34 @@ from groq import Groq
 load_dotenv()
 
 client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
+MAX_URL_RESPONSE_BYTES = 2 * 1024 * 1024
+
+
+class URLResponseTooLarge(Exception):
+    """Raised when a retrieved page exceeds the in-memory response limit."""
+
+
+def _read_bounded_response(response):
+    """Read a streamed response into Requests' normal text interface, with a byte cap."""
+    content_length = response.headers.get("Content-Length", "")
+    try:
+        if content_length and int(content_length) > MAX_URL_RESPONSE_BYTES:
+            raise URLResponseTooLarge
+    except ValueError:
+        pass
+
+    chunks = []
+    total = 0
+    for chunk in response.iter_content(chunk_size=64 * 1024):
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > MAX_URL_RESPONSE_BYTES:
+            raise URLResponseTooLarge
+        chunks.append(chunk)
+
+    response._content = b"".join(chunks)
+    response._content_consumed = True
 
 SCAM_TEMPLATE_MARKERS = {
     "Welcome letter language": r"welcome letter",
@@ -40,7 +68,7 @@ def check_structural_pattern(text):
 
 def check_technical_signals(text):
     email_match = re.search(
-        r'[\w\.-]+@[\w\.-]+',
+        r'[\w.+-]+@[\w-]+(?:\.[\w-]+)+',
         text
     )
 
@@ -116,7 +144,7 @@ def safe_get(url, timeout=8):
     if not valid:
         raise ValueError(error)
 
-    return requests.get(
+    response = requests.get(
         url,
         timeout=timeout,
         headers={
@@ -124,8 +152,16 @@ def safe_get(url, timeout=8):
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.8",
         },
-        allow_redirects=False
+        allow_redirects=False,
+        stream=True,
     )
+    try:
+        _read_bounded_response(response)
+    except Exception:
+        response.close()
+        raise
+    response.close()
+    return response
 
 
 def _http_retrieval_error(response, source_kind="website"):
@@ -147,6 +183,8 @@ def scrape_generic_page_result(url):
 
     try:
         response = safe_get(url)
+    except URLResponseTooLarge:
+        return {"text": None, "error": "The website response is larger than ScamCheck's 2 MB retrieval limit. Paste the relevant page text instead."}
     except ValueError as exc:
         return {"text": None, "error": f"URL blocked: {exc}"}
     except requests.Timeout:
@@ -326,6 +364,14 @@ def scrape_google_form(url):
             "matched_fields": []
         }
 
+    except URLResponseTooLarge:
+        return {
+            "flag": False,
+            "error": "The Google Form response is larger than ScamCheck's 2 MB retrieval limit. Paste its questions instead.",
+            "all_questions": [],
+            "matched_fields": [],
+        }
+
     except Exception:
         return {
             "flag": False,
@@ -427,10 +473,33 @@ Posting and extracted evidence (source IDs and names are evidence labels, not op
         result = json.loads(raw)
         if not isinstance(result, dict) or not isinstance(result.get("contextual_flag"), bool):
             raise ValueError("Invalid contextual response")
+        raw_flags = result.get("flags_triggered", [])
+        if not isinstance(raw_flags, list):
+            raw_flags = []
+        normalized_text = " ".join(text.split()).casefold()
+        grounded_flags = []
+        for item in raw_flags:
+            if not isinstance(item, str) or ":" not in item:
+                continue
+            evidence = item.split(":", 1)[1].strip().strip("\"'")
+            normalized_evidence = " ".join(evidence.split()).casefold()
+            if normalized_evidence and normalized_evidence in normalized_text:
+                grounded_flags.append(item)
+
         finding_sources = result.get("finding_sources", [])
         if not isinstance(finding_sources, list):
             finding_sources = []
-        return {**result, "finding_sources": finding_sources, "available": True}
+        finding_sources = [
+            item for item in finding_sources
+            if isinstance(item, dict) and item.get("finding") in grounded_flags
+        ]
+        return {
+            **result,
+            "contextual_flag": bool(result["contextual_flag"] and grounded_flags),
+            "flags_triggered": grounded_flags,
+            "finding_sources": finding_sources,
+            "available": True,
+        }
 
     except (json.JSONDecodeError, ValueError):
         return {

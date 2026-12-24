@@ -7,7 +7,11 @@ import scamcheck
 
 
 def response(status=200, html="", content_type="text/html; charset=utf-8"):
-    return Mock(status_code=status, text=html, headers={"Content-Type": content_type})
+    body = html.encode("utf-8") if isinstance(html, str) else html
+    value = Mock(status_code=status, text=body.decode("utf-8", errors="replace"), headers={"Content-Type": content_type})
+    value.iter_content = Mock(return_value=iter([body]))
+    value.close = Mock()
+    return value
 
 
 class UrlExtractionTests(unittest.TestCase):
@@ -57,7 +61,36 @@ class UrlExtractionTests(unittest.TestCase):
             scamcheck.safe_get("https://example.org")
         self.assertFalse(get.call_args.kwargs["allow_redirects"])
         self.assertEqual(get.call_args.kwargs["timeout"], 8)
+        self.assertTrue(get.call_args.kwargs["stream"])
         self.assertIn("User-Agent", get.call_args.kwargs["headers"])
+        get.return_value.close.assert_called_once()
+
+    def test_safe_get_rejects_large_content_length_without_buffering(self):
+        large = response()
+        large.headers["Content-Length"] = str(scamcheck.MAX_URL_RESPONSE_BYTES + 1)
+        with patch.object(scamcheck, "validate_url", return_value=(True, "")), patch.object(
+            scamcheck.requests, "get", return_value=large
+        ):
+            with self.assertRaises(scamcheck.URLResponseTooLarge):
+                scamcheck.safe_get("https://example.org")
+        large.iter_content.assert_not_called()
+        large.close.assert_called_once()
+
+    def test_safe_get_rejects_chunked_body_over_limit(self):
+        oversized = b"x" * (scamcheck.MAX_URL_RESPONSE_BYTES + 1)
+        large = response(html=oversized)
+        with patch.object(scamcheck, "validate_url", return_value=(True, "")), patch.object(
+            scamcheck.requests, "get", return_value=large
+        ):
+            with self.assertRaises(scamcheck.URLResponseTooLarge):
+                scamcheck.safe_get("https://example.org")
+        large.close.assert_called_once()
+
+    def test_oversized_page_returns_actionable_retrieval_error(self):
+        with patch.object(scamcheck, "safe_get", side_effect=scamcheck.URLResponseTooLarge):
+            result = scamcheck.scrape_generic_page_result("https://example.org")
+        self.assertIsNone(result["text"])
+        self.assertIn("2 MB retrieval limit", result["error"])
 
     def test_safe_get_rejects_private_destination_before_request(self):
         with patch.object(scamcheck, "validate_url", return_value=(False, "Private or internal network URLs are not allowed.")), patch.object(
