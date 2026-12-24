@@ -19,13 +19,22 @@ The internship includes a structured onboarding process and regular mentorship f
 
 The internship is remote and will run for 8 weeks. Interested candidates can apply through the official company application process. There is no application fee or payment required to apply.`;
 
+const LINK_TYPES = {
+  company_website: "Company / organization website",
+  posting_url: "Job / internship posting",
+  application_form: "Application form",
+};
+
 export default function SkillInput({ onAnalyze, loading, onDemo, onClear, documents, extracting, onFilesSelected, onRemoveFile }) {
   const [content, setContent] = useState("");
-  const [url, setUrl] = useState("");
+  const [links, setLinks] = useState([]);
+  const [linkType, setLinkType] = useState("company_website");
+  const [linkName, setLinkName] = useState("");
+  const [linkUrl, setLinkUrl] = useState("");
   const [inputError, setInputError] = useState("");
   const failedDocuments = documents.filter((document) => document.status === "error");
   const hasAvailableSource = Boolean(
-    content.trim() || url.trim() || documents.some((document) => document.status === "success" && document.text)
+    content.trim() || links.length || documents.some((document) => document.status === "success" && document.text)
   );
 
   const submit = (continueWithPartial = false) => {
@@ -35,24 +44,66 @@ export default function SkillInput({ onAnalyze, loading, onDemo, onClear, docume
       return;
     }
     const extractedText = documents.map((document) => document.text).filter(Boolean).join("\n\n");
-    const combinedText = [content.trim(), extractedText].filter(Boolean).join("\n\n");
-    if (failedDocuments.length && !combinedText.trim() && !url.trim()) {
-      setInputError("All selected files failed extraction and no pasted text or URL is available. Remove failed files or add another source.");
+    if (failedDocuments.length && !content.trim() && !extractedText && !links.length) {
+      setInputError("All selected files failed extraction and no other source is available. Remove failed files or add text or a link.");
       return;
     }
     if (failedDocuments.length && !continueWithPartial) {
       return;
     }
-    if (combinedText.length > 20000) {
-      setInputError("Pasted and extracted text exceeds the 20,000 character analysis limit. Remove a file or shorten the pasted text.");
+    if (content.length + extractedText.length > 50000) {
+      setInputError("Combined pasted and extracted text exceeds the 50,000 character limit. Remove a file or shorten the text.");
       return;
     }
-    onAnalyze(combinedText, url, failedDocuments.map(({ filename, error }) => ({ filename, error })));
+    const sources = [];
+    if (content.trim()) {
+      sources.push({ id: "pasted-content", name: "Pasted content", type: "pasted_text", content: content.trim() });
+    }
+    for (const document of documents) {
+      sources.push({
+        id: document.id,
+        name: document.filename,
+        type: "document",
+        status: document.status === "error" ? "error" : "success",
+        content: document.text || "",
+        error: document.error || "",
+      });
+    }
+    sources.push(...links.map((link) => ({ ...link })));
+    if (sources.length > 12) {
+      setInputError("Submit up to 12 sources at a time. Remove a source before continuing.");
+      return;
+    }
+    onAnalyze(sources);
+  };
+
+  const addLink = (event) => {
+    event.preventDefault();
+    if (!linkUrl.trim()) {
+      setInputError("Enter a link before adding it.");
+      return;
+    }
+    if (links.length + documents.length + (content.trim() ? 1 : 0) >= 12) {
+      setInputError("Submit up to 12 sources at a time. Remove a source before adding another.");
+      return;
+    }
+    setLinks((current) => [...current, {
+      id: `link-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+      name: linkName.trim() || `${LINK_TYPES[linkType]} ${current.length + 1}`,
+      type: linkType,
+      url: linkUrl.trim(),
+      status: "ready",
+    }]);
+    setLinkName("");
+    setLinkUrl("");
+    setInputError("");
   };
 
   const loadDemo = (text) => {
     setContent(text);
-    setUrl("");
+    setLinks([]);
+    setLinkName("");
+    setLinkUrl("");
     setInputError("");
     onClear();
     onDemo(text);
@@ -60,7 +111,9 @@ export default function SkillInput({ onAnalyze, loading, onDemo, onClear, docume
 
   const clearInputs = () => {
     setContent("");
-    setUrl("");
+    setLinks([]);
+    setLinkName("");
+    setLinkUrl("");
     setInputError("");
     onClear();
   };
@@ -142,22 +195,58 @@ export default function SkillInput({ onAnalyze, loading, onDemo, onClear, docume
               Continue with available sources
             </button>
           ) : (
-            <p>Add pasted text or a URL, or remove the failed files, before analyzing.</p>
+            <p>Add pasted text or a link, or remove the failed files, before analyzing.</p>
           )}
         </div>
       )}
       {inputError && <div className="input-error" role="alert">{inputError}</div>}
 
-      <label>
-        Application / Posting Link <span>(optional)</span>
-      </label>
-      <input
-        type="url"
-        value={url}
-        onChange={(e) => setUrl(e.target.value)}
-        placeholder="https://example.com/apply"
-        disabled={loading}
-      />
+      <label>Opportunity links <span>(add company, posting, and application links)</span></label>
+      <form className="link-entry" onSubmit={addLink}>
+        <select value={linkType} onChange={(event) => setLinkType(event.target.value)} disabled={loading}>
+          {Object.entries(LINK_TYPES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+        <input
+          type="text"
+          value={linkName}
+          onChange={(event) => setLinkName(event.target.value)}
+          placeholder="Source name (optional)"
+          disabled={loading}
+          maxLength={255}
+        />
+        <input
+          type="url"
+          value={linkUrl}
+          onChange={(event) => setLinkUrl(event.target.value)}
+          placeholder="https://example.com/opportunity"
+          disabled={loading}
+          maxLength={2000}
+        />
+        <button type="submit" className="add-link-btn" disabled={loading || extracting}>Add link</button>
+      </form>
+      {links.length > 0 && (
+        <ul className="uploaded-files source-links" aria-label="Added links">
+          {links.map((link) => (
+            <li className="uploaded-file file-pending" key={link.id}>
+              <div className="uploaded-file-info">
+                <strong>{link.name}</strong>
+                <span>{LINK_TYPES[link.type]}</span>
+                <span>{link.url}</span>
+                <span className="file-status">Ready to check</span>
+              </div>
+              <button
+                type="button"
+                className="remove-file-btn"
+                onClick={() => setLinks((current) => current.filter((item) => item.id !== link.id))}
+                disabled={loading}
+                aria-label={`Remove ${link.name}`}
+              >
+                Remove
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
 
       <button className="analyze-btn" onClick={submit} disabled={loading || extracting}>
         {loading ? "Analyzing..." : "Analyze Opportunity →"}
@@ -183,7 +272,7 @@ export default function SkillInput({ onAnalyze, loading, onDemo, onClear, docume
         </button>
       </div>
 
-      {(content || url || documents.length > 0) && !loading && !extracting && (
+      {(content || links.length > 0 || documents.length > 0) && !loading && !extracting && (
         <button
           className="clear-btn"
           onClick={clearInputs}

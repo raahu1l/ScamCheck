@@ -2,6 +2,7 @@ from flask import Flask, request, jsonify
 from flask_cors import CORS
 from scamcheck import analyze_input
 from document_extraction import extract_document, MAX_FILE_BYTES
+from source_analysis import analyze_sources, SOURCE_TYPES, URL_SOURCE_TYPES
 import os
 from dotenv import load_dotenv
 from werkzeug.exceptions import RequestEntityTooLarge
@@ -52,6 +53,7 @@ def analyze():
     content = data.get("content") or ""
     url = data.get("url") or ""
     unavailable_sources = data.get("unavailable_sources", [])
+    sources = data.get("sources")
 
     # Validate data types
     if not isinstance(content, str):
@@ -71,6 +73,57 @@ def analyze():
             "filename": source["filename"][:255],
             "error": source["error"][:500],
         })
+
+    if sources is not None:
+        if not isinstance(sources, list) or len(sources) > 12:
+            return jsonify({"error": "Submit up to 12 sources at a time."}), 400
+        normalized_multi_sources = []
+        seen_ids = set()
+        total_text_chars = 0
+        for index, source in enumerate(sources, start=1):
+            if not isinstance(source, dict):
+                return jsonify({"error": "Each source must be an object."}), 400
+            source_id = source.get("id") or f"source-{index}"
+            name = source.get("name") or f"Source {index}"
+            source_type = source.get("type")
+            content_value = source.get("content", "")
+            url_value = source.get("url", "")
+            source_status = source.get("status", "ready")
+            source_error = source.get("error", "")
+            if not all(isinstance(value, str) for value in (source_id, name, source_type, content_value, url_value, source_status, source_error)):
+                return jsonify({"error": "Source fields must be text."}), 400
+            if len(source_id) > 100 or len(name) > 255 or source_id in seen_ids:
+                return jsonify({"error": "Source identifiers or names are invalid."}), 400
+            if source_type not in SOURCE_TYPES:
+                return jsonify({"error": f"Unsupported source type: {source_type}"}), 400
+            if source_status not in {"ready", "success", "error"}:
+                return jsonify({"error": "Invalid source status."}), 400
+            if source_type in URL_SOURCE_TYPES and len(url_value) > 2000:
+                return jsonify({"error": "A source URL is too long. Maximum 2,000 characters."}), 400
+            if source_type not in URL_SOURCE_TYPES and len(content_value) > 20000:
+                return jsonify({"error": f"Source {name} exceeds the 20,000 character limit."}), 400
+            total_text_chars += len(content_value)
+            seen_ids.add(source_id)
+            normalized_multi_sources.append({
+                "id": source_id,
+                "name": name,
+                "type": source_type,
+                "content": content_value,
+                "url": url_value,
+                "status": source_status,
+                "error": source_error[:500],
+            })
+
+        if total_text_chars > 50000:
+            return jsonify({"error": "Combined source text is too large. Maximum is 50,000 characters."}), 400
+
+        result = analyze_sources(
+            normalized_multi_sources,
+            legacy_content=content.strip(),
+            legacy_url=url.strip() or None,
+            unavailable_sources=normalized_sources,
+        )
+        return jsonify(result), 400 if result.get("error") else 200
 
     # Require at least one input
     if not content.strip() and not url.strip():

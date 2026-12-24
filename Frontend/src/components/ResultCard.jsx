@@ -18,6 +18,8 @@ export default function ResultCard({ result }) {
   const coverage = result.coverage || { status: "complete", unavailable: [] };
   const unavailable = coverage.unavailable || [];
   const unavailableSources = coverage.unavailable_sources || [];
+  const sources = result.sources || [];
+  const contradictions = result.contradictions || [];
   const incompleteCaution = verdict === "Caution" && result.verdict_reason === "incomplete_analysis";
 
   const sections = [
@@ -43,7 +45,9 @@ export default function ResultCard({ result }) {
     {
       key: "contextual",
       title: "Contextual reasoning",
-      flag: contextual.available === false ? null : contextual.contextual_flag,
+      flag: contextual.contextual_flag || contextual.cross_source_flag
+        ? true
+        : contextual.available === false ? null : false,
       details:
   contextual.flags_triggered?.length ? (
     <ul className="reason-list">
@@ -51,7 +55,9 @@ export default function ResultCard({ result }) {
         <li key={index}>{reason}</li>
       ))}
     </ul>
-      ) : contextual.available === false ? (
+  ) : contextual.cross_source_flag ? (
+    "Cross-source contradictions are listed above."
+  ) : contextual.available === false ? (
     contextual.error || "Contextual analysis could not be completed."
   ) : (
     "No significant contextual red flags detected."
@@ -93,6 +99,41 @@ export default function ResultCard({ result }) {
             </li>
           ))}
         </ul>
+      )}
+      {contradictions.length > 0 && (
+        <div className="contradiction-note">
+          <div className="box-label">CONFLICTING DETAILS</div>
+          <ul>
+            {contradictions.map((item, index) => (
+              <li key={`${item.type}-${index}`}>
+                <b>{item.type.replaceAll("_", " ")}:</b> {item.description}
+                {item.values?.map((value) => ` ${value.value} (${value.source_ids.join(", ")})`).join("; ")}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {sources.length > 0 && (
+        <details className="source-overview">
+          <summary>Sources checked ({sources.length})</summary>
+          <ul>
+            {sources.map((source) => (
+              <li key={source.id} className={`source-overview-item source-${source.status}`}>
+                <b>{source.name}</b> <span>({source.type}, {source.status})</span>
+                {source.error && <div>{source.error}</div>}
+                {source.findings?.length > 0 && (
+                  <ul>
+                    {source.findings.map((finding, index) => (
+                      <li key={`${finding.check}-${index}`}>
+                        {finding.signal}: “{finding.evidence}”
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
 
       <div className="signal-list">

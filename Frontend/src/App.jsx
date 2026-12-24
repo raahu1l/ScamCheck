@@ -74,8 +74,11 @@ function App() {
     }
   };
 
-  const analyze = async (content, url, unavailableSources = []) => {
-    if (!content.trim() && !url.trim()) {
+  const analyze = async (sources) => {
+    const hasUsableSource = sources.some((source) => (
+      source.status !== "error" && (source.content?.trim() || source.url?.trim())
+    ));
+    if (!hasUsableSource) {
       setError("Paste the posting text or provide an application link.");
       return;
     }
@@ -91,10 +94,7 @@ function App() {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          type: "text",
-          content: content.trim(),
-          url: url.trim() || null,
-          unavailable_sources: unavailableSources,
+          sources,
         }),
       });
 
@@ -144,7 +144,12 @@ function App() {
           extracting={extracting}
           onFilesSelected={extractFiles}
           onRemoveFile={(id) => setDocuments((current) => current.filter((file) => file.id !== id))}
-          onDemo={(text) => analyze(text, "")}
+          onDemo={(text) => analyze([{
+            id: "demo-pasted-content",
+            name: "Pasted content",
+            type: "pasted_text",
+            content: text,
+          }])}
           onClear={() => {
             setResult(null);
             setError("");
