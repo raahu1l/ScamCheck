@@ -21,7 +21,12 @@
 ScamCheck is an AI-assisted risk-analysis tool for opportunities that might be scams. You submit messages, documents, screenshots, and links, and it combines deterministic detection rules with contextual AI reasoning to give a verdict backed by evidence from your own sources.
 
 ## 🖥️ Screenshots
-![Main screen](./screenshots/main.png)
+
+### Interface
+![ScamCheck Interface](./docs/screenshots/interface.png)
+
+### Analysis Results
+![ScamCheck Analysis](./docs/screenshots/analysis.png)
 
 ## ❗ Problem
 Students often meet fake internships, jobs, and scholarships that use disguised registration fees, requests for UPI details or transaction IDs, instant-selection claims, referral schemes, and urgency-based messaging. ScamCheck helps users examine the evidence before they share personal information or make a payment.
