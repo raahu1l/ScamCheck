@@ -14,6 +14,45 @@ load_dotenv()
 client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
 MAX_URL_RESPONSE_BYTES = 2 * 1024 * 1024
 
+REQUIRED_PAYMENT_PATTERNS = (
+    re.compile(
+        r"\b(?:must|need to|have to|are required to)\s+pay\b(?!\s+attention\b)[^\n.;]{0,80}"
+        r"(?:\b(?:fee|fees|registration|application|joining|administrative|admin|inr|rs\.?|rupees?)\b|₹|\$\s*\d)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bpay\b(?!\s+attention\b)[^\n.;]{0,80}"
+        r"\b(?:fee|fees|registration|application|joining|administrative|admin)\b[^\n.;]{0,40}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:registration|application|joining|administrative|admin)\s+fee\b"
+        r"[^\n.;]{0,70}\b(?:is\s+)?(?:required|mandatory|payable|charged|must be paid)\b",
+        re.IGNORECASE,
+    ),
+)
+OPTIONAL_SERVICE_FEE_CONTEXT = re.compile(
+    r"\b(?:optional|if you choose|if desired|if requested)\b[^\n.;]{0,80}"
+    r"\b(?:certificate|certification|training|service|fee)\b"
+    r"|\b(?:certificate|certification|training|service)\b[^\n.;]{0,80}"
+    r"\b(?:optional|if you choose|if desired|if requested)\b",
+    re.IGNORECASE,
+)
+NO_PAYMENT_REQUIRED = re.compile(
+    r"\bno\s+(?:(?:application|registration|joining|administrative|admin)\s+)?fee\b"
+    r"[^.;]{0,30}\b(?:is\s+)?(?:not\s+)?(?:required|mandatory|payable)\b"
+    r"|\bno payment(?: is)? required\b|\bfree to apply\b|\bdoes not require payment\b"
+    r"|\b(?:fee|payment)\s+(?:is\s+)?not\s+(?:required|mandatory|payable)\b",
+    re.IGNORECASE,
+)
+UNSUPPORTED_FEE_ADVICE = re.compile(
+    r"\b(?:posting|offer|message|document|opportunity|application)\s+"
+    r"(?:requests?|requires?|asks? for|demands?)\s+(?:an?\s+)?"
+    r"(?:upfront\s+|administrative\s+|registration\s+|application\s+|joining\s+)?fee\b"
+    r"|\b(?:mandatory|required|must|need to)\s+pay\b",
+    re.IGNORECASE,
+)
+
 
 class URLResponseTooLarge(Exception):
     """Raised when a retrieved page exceeds the in-memory response limit."""
@@ -91,6 +130,48 @@ def check_technical_signals(text):
         "flag": generic,
         "note": f"contact via {domain}"
     }
+
+
+def detect_required_payment_evidence(text):
+    """Return exact text spans that explicitly require an opportunity-related payment."""
+    text = text or ""
+    spans = []
+    for pattern in REQUIRED_PAYMENT_PATTERNS:
+        for match in pattern.finditer(text or ""):
+            separators = ".!?;\n"
+            left = max((text.rfind(separator, 0, match.start()) for separator in separators), default=-1) + 1
+            right_candidates = [text.find(separator, match.end()) for separator in separators]
+            right_candidates = [position for position in right_candidates if position >= 0]
+            right = min(right_candidates) if right_candidates else len(text)
+            sentence = text[left:right]
+            if OPTIONAL_SERVICE_FEE_CONTEXT.search(sentence):
+                continue
+            denial = NO_PAYMENT_REQUIRED.search(sentence)
+            if denial and left + denial.start() <= match.start() and left + denial.end() >= match.end():
+                continue
+            spans.append((match.start(), match.end()))
+
+    merged = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return [text[start:end].strip() for start, end in merged]
+
+
+def _evidence_overlaps(left, right):
+    left = " ".join((left or "").split()).casefold()
+    right = " ".join((right or "").split()).casefold()
+    if not left or not right:
+        return False
+    if left in right or right in left:
+        return True
+    left_words = left.split()
+    right_words = right.split()
+    left_ngrams = {" ".join(left_words[index:index + 5]) for index in range(len(left_words) - 4)}
+    right_ngrams = {" ".join(right_words[index:index + 5]) for index in range(len(right_words) - 4)}
+    return bool(left_ngrams & right_ngrams)
 
 def validate_url(url):
     try:
@@ -409,6 +490,8 @@ Analyze these contextual dimensions:
 
 1. payment_context:
    - none
+   - disclosed-optional-certificate-or-service-fee
+   - required-registration-or-administrative-fee
    - reasonable-refundable-official
    - suspicious-personal-account
 
@@ -433,6 +516,9 @@ Evidence rules:
 - Every item in flags_triggered MUST include the exact evidence or a faithful short quote from the posting.
 - When source records are provided, cite the source IDs that directly contain the quoted evidence. Never infer an ID from source type or name alone.
 - Do not create a flag unless the posting contains supporting evidence.
+- Treat an explicitly required registration, application, joining, or administrative fee as a warning and quote the exact requirement.
+- Do not treat a price list alone, or a fee explicitly tied only to an optional certificate or service, as a required opportunity fee.
+- A fee finding alone is a warning for verification; do not call it fraud without other supporting evidence.
 - If evidence is insufficient, do not flag it.
 - Keep explanations concise.
 - The follow_up_question must ask for something the applicant can independently verify.
@@ -631,10 +717,44 @@ def analyze_input(input_type, content, url=None, unavailable_sources=None, sourc
         source_context=source_context,
     ) if sufficient_content else {"contextual_flag": False, "flags_triggered": [], "follow_up_question": "", "advice": "There was not enough posting content for contextual analysis.", "available": False, "error": "Insufficient extracted content."}
 
+    payment_evidence = detect_required_payment_evidence(text_for_llm)
+    c_result["deterministic_flag"] = bool(payment_evidence)
+    if payment_evidence:
+        c_result["contextual_flag"] = True
+        c_result["flags_triggered"] = list(c_result.get("flags_triggered") or [])
+        for evidence in payment_evidence:
+            reason = f"required payment: {evidence}"
+            already_reported = any(
+                isinstance(existing, str)
+                and ":" in existing
+                and _evidence_overlaps(evidence, existing.split(":", 1)[1])
+                for existing in c_result["flags_triggered"]
+            )
+            if reason not in c_result["flags_triggered"] and not already_reported:
+                c_result["flags_triggered"].append(reason)
+        advice = (c_result.get("advice") or "").strip()
+        if not re.search(r"\b(?:fee|payment|pay|paid)\b", advice, re.IGNORECASE):
+            c_result["advice"] = (
+                f"{advice} The submitted text states that a fee is required. "
+                "Verify the requirement and amount through an official channel before paying."
+            ).strip()
+    else:
+        advice = c_result.get("advice") or ""
+        if UNSUPPORTED_FEE_ADVICE.search(advice):
+            c_result["advice"] = (
+                "The submitted text does not contain a confirmed required-fee statement. "
+                "Verify any payment request through an official channel before paying."
+            )
+
+    contextual_risk_flag = bool(
+        c_result.get("contextual_flag")
+        and (c_result.get("available") or c_result.get("deterministic_flag"))
+    )
+
     verdict = fuse_verdict(
         a_result["flag"],
         b_result["flag"],
-        c_result["contextual_flag"] if c_result.get("available") else None
+        contextual_risk_flag if (c_result.get("available") or c_result.get("deterministic_flag")) else None
     )
 
     completed = ["structural", "technical"]
@@ -650,7 +770,7 @@ def analyze_input(input_type, content, url=None, unavailable_sources=None, sourc
         unavailable.append("content")
 
     status = "insufficient" if not sufficient_content else "partial" if unavailable else "complete"
-    has_risk_evidence = any((a_result["flag"], b_result["flag"], c_result.get("contextual_flag", False) and c_result.get("available", False)))
+    has_risk_evidence = any((a_result["flag"], b_result["flag"], contextual_risk_flag))
 
     # Missing checks cannot count as negative evidence. Keep High Risk when the
     # completed checks already support it; otherwise incomplete analysis is Caution.

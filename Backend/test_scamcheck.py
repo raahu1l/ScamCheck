@@ -6,12 +6,12 @@ from unittest.mock import Mock, patch
 import scamcheck
 
 
-def groq_response(contextual_flag=False, flags=None):
+def groq_response(contextual_flag=False, flags=None, advice="Verify details independently."):
     payload = {
         "contextual_flag": contextual_flag,
         "flags_triggered": flags or [],
         "follow_up_question": "Can you confirm this on the organization's official site?",
-        "advice": "Verify details independently.",
+        "advice": advice,
     }
     return SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))],
@@ -89,6 +89,79 @@ class AnalysisReliabilityTests(unittest.TestCase):
         self.assertTrue(result["contextual"]["contextual_flag"])
         self.assertEqual(result["contextual"]["flags_triggered"], ["urgency: register within 24 hours"])
         self.assertEqual(result["verdict"], "Caution")
+
+    def test_required_administrative_fee_is_caution_even_if_groq_misses_the_flag(self):
+        self.groq_create.return_value = groq_response(
+            False,
+            [],
+        )
+        text = (
+            "A one-time administrative fee is required. Fee options are INR 199 and INR 299. "
+            "The offer letter and internship access are provided after registration. "
+            "The email describes documentation and certification benefits."
+        )
+        result = scamcheck.analyze_input("text", text)
+
+        self.assertEqual(result["verdict"], "Caution")
+        self.assertEqual(result["verdict_reason"], "risk_signals")
+        self.assertFalse(result["structural"]["flag"])
+        self.assertFalse(result["technical"]["flag"])
+        self.assertTrue(result["contextual"]["deterministic_flag"])
+        self.assertIn("administrative fee is required", result["contextual"]["flags_triggered"][0])
+        self.assertIn("fee is required", result["contextual"]["advice"])
+
+    def test_optional_certificate_fee_and_unconfirmed_fee_list_are_not_required_payment(self):
+        self.groq_create.return_value = groq_response(False, [])
+        text = (
+            "The opportunity describes documentation support. Optional certification services "
+            "are available for INR 199 or INR 299. Applicants can choose whether to purchase them."
+        )
+        result = scamcheck.analyze_input("text", text)
+
+        self.assertEqual(result["verdict"], "Likely Safe")
+        self.assertFalse(result["contextual"]["deterministic_flag"])
+        self.assertEqual(result["contextual"]["flags_triggered"], [])
+
+        disclosed_only = scamcheck.analyze_input(
+            "text",
+            "The email lists administrative fee options of INR 199 and INR 299. "
+            "It provides role responsibilities, eligibility, an interview stage, and application details.",
+        )
+        self.assertEqual(disclosed_only["verdict"], "Likely Safe")
+        self.assertFalse(disclosed_only["contextual"]["deterministic_flag"])
+        self.assertEqual(
+            scamcheck.detect_required_payment_evidence("Applicants must pay attention to the fee schedule."),
+            [],
+        )
+
+    def test_unfounded_fee_claim_in_advice_is_not_displayed_as_evidence(self):
+        self.groq_create.return_value = groq_response(
+            False,
+            [],
+            advice="The posting requests an upfront fee; verify before paying.",
+        )
+        result = scamcheck.analyze_input(
+            "text",
+            "A detailed internship description lists engineering duties, eligibility, an interview, "
+            "and a published application process. Applicants are reviewed by the team.",
+        )
+
+        self.assertEqual(result["verdict"], "Likely Safe")
+        self.assertFalse(result["contextual"]["contextual_flag"])
+        self.assertIn("does not contain a confirmed required-fee statement", result["contextual"]["advice"])
+
+    def test_required_fee_signal_survives_groq_failure_as_partial_caution(self):
+        self.groq_create.side_effect = RuntimeError("Groq unavailable")
+        result = scamcheck.analyze_input(
+            "text",
+            "A one-time administrative fee is required before registration. "
+            "The internship has documented responsibilities, eligibility, and an application process.",
+        )
+
+        self.assertEqual(result["verdict"], "Caution")
+        self.assertEqual(result["verdict_reason"], "risk_signals")
+        self.assertEqual(result["coverage"]["status"], "partial")
+        self.assertTrue(result["contextual"]["deterministic_flag"])
 
     def test_scholarship_fee_evidence_is_a_warning(self):
         self.groq_create.return_value = groq_response(

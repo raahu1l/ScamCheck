@@ -397,10 +397,11 @@ def analyze_sources(request_sources, legacy_content="", legacy_url=None, unavail
 
     contextual = result.get("contextual", {})
     contextual_available_flag = bool(contextual.get("available") and contextual.get("contextual_flag"))
+    contextual_deterministic_flag = bool(contextual.get("deterministic_flag"))
     for source in usable:
         source["analysis_status"] = "complete" if contextual.get("available") else "partial"
     contextual["cross_source_flag"] = bool(contradictions)
-    combined_contextual_flag = contextual_available_flag or bool(contradictions)
+    combined_contextual_flag = contextual_available_flag or contextual_deterministic_flag or bool(contradictions)
     verdict = fuse_verdict(
         bool(result["structural"].get("flag")),
         bool(result["technical"].get("flag")),
@@ -425,6 +426,7 @@ def analyze_sources(request_sources, legacy_content="", legacy_url=None, unavail
         result["structural"].get("flag")
         or result["technical"].get("flag")
         or contextual_available_flag
+        or contextual_deterministic_flag
         or contradictions
     )
     result.update({

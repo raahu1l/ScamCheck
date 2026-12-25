@@ -1,6 +1,9 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 from unittest.mock import patch
 
+import scamcheck
 import source_analysis
 from app import app
 
@@ -125,6 +128,32 @@ class UnifiedAnalysisTests(unittest.TestCase):
         self.assertEqual(result["coverage"]["unavailable_sources"][0]["filename"], "broken.pdf")
         self.assertEqual(result["sources"][1]["error"], "PDF unreadable.")
         self.assertEqual(result["coverage"]["unavailable"], ["uploaded_files"])
+
+    def test_required_payment_remains_a_warning_with_partial_sources_and_groq_failure(self):
+        self.groq.stop()
+        groq_client = SimpleNamespace(chat=SimpleNamespace(
+            completions=SimpleNamespace(create=Mock(side_effect=RuntimeError("Groq unavailable")))
+        ))
+        with patch.object(scamcheck, "client", groq_client):
+            result = self.analyze([
+                source(
+                    "offer-text",
+                    "offer.txt",
+                    "A one-time administrative fee is required before registration. " + LONG_TEXT,
+                ),
+                {"id": "failed-doc", "name": "terms.pdf", "type": "document", "status": "error", "error": "Unreadable scan."},
+            ]).get_json()
+
+        self.assertEqual(result["verdict"], "Caution")
+        self.assertEqual(result["verdict_reason"], "risk_signals")
+        self.assertEqual(result["coverage"]["status"], "partial")
+        self.assertTrue(result["contextual"]["deterministic_flag"])
+        payment_finding = next(
+            item for item in result["contextual"]["finding_attributions"]
+            if item["finding"].startswith("required payment:")
+        )
+        self.assertEqual(payment_finding["source_ids"], ["offer-text"])
+        self.assertEqual(result["coverage"]["unavailable"], ["uploaded_files", "contextual"])
 
     def test_all_sources_failing_is_blocked(self):
         response = self.analyze([

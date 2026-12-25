@@ -1,7 +1,9 @@
 import io
+import json
 import os
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pymupdf as fitz
 from docx import Document
@@ -282,6 +284,74 @@ class DocumentExtractionTests(unittest.TestCase):
         payload = response.get_json()
         self.assertEqual(response.status_code, 200)
         self.assertEqual([item["status"] for item in payload["files"]], ["success", "error"])
+
+    def test_bright_layer_two_screenshot_ocr_fee_warning_reaches_verdict(self):
+        screenshot_text = [
+            (
+                "Bright Layer Internship. A one-time administrative fee is required. "
+                "Fee options are INR 199 and INR 299. Offer letter and internship access "
+                "are provided after registration."
+            ),
+            (
+                "The supplied email does not document a stipend. Documentation support "
+                "and certification benefits are described."
+            ),
+        ]
+        contextual_response = {
+            "contextual_flag": True,
+            "flags_triggered": [
+                "payment request: applicants must provide INR 199 or INR 299 before access"
+            ],
+            "finding_sources": [],
+            "advice": "The posting requests a fee and recommends verification before paying.",
+            "follow_up_question": "Can the organization confirm the required fee through its official channel?",
+        }
+        groq_response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+            content=json.dumps(contextual_response)
+        ))])
+        groq_client = SimpleNamespace(chat=SimpleNamespace(
+            completions=SimpleNamespace(create=Mock(return_value=groq_response))
+        ))
+        client = app.test_client()
+        with patch.object(extraction, "_run_ocr", side_effect=screenshot_text), patch(
+            "scamcheck.client", groq_client
+        ):
+            extracted_response = client.post(
+                "/extract",
+                data={"files": [
+                    (io.BytesIO(make_image("PNG")), "bright-layer-1.png", "image/png"),
+                    (io.BytesIO(make_image("PNG")), "bright-layer-2.png", "image/png"),
+                ]},
+                content_type="multipart/form-data",
+            )
+            extracted_files = extracted_response.get_json()["files"]
+            self.assertEqual([item["status"] for item in extracted_files], ["success", "success"])
+            analysis_response = client.post("/analyze", json={"sources": [
+                {
+                    "id": f"bright-shot-{index}",
+                    "name": item["filename"],
+                    "type": "document",
+                    "status": "success",
+                    "content": item["text"],
+                }
+                for index, item in enumerate(extracted_files, start=1)
+            ]})
+
+        result = analysis_response.get_json()
+        self.assertEqual(analysis_response.status_code, 200)
+        self.assertEqual(result["verdict"], "Caution")
+        self.assertEqual(result["verdict_reason"], "risk_signals")
+        self.assertFalse(result["structural"]["flag"])
+        self.assertFalse(result["technical"]["flag"])
+        self.assertTrue(result["contextual"]["contextual_flag"])
+        self.assertNotIn(contextual_response["flags_triggered"][0], result["contextual"]["flags_triggered"])
+        payment_finding = next(
+            item for item in result["contextual"]["finding_attributions"]
+            if item["finding"].startswith("required payment:")
+        )
+        self.assertEqual(payment_finding["source_ids"], ["bright-shot-1"])
+        self.assertEqual(payment_finding["attribution_status"], "verified")
+        self.assertIn("requests a fee", result["contextual"]["advice"])
 
     def test_existing_analyze_api_still_accepts_text_and_url(self):
         content = "A detailed internship opportunity with responsibilities, eligibility, and application steps."
