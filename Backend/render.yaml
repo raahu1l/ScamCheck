@@ -1,9 +1,9 @@
 services:
   - type: web
     name: skillnav-backend
-    runtime: python
-    buildCommand: apt-get update && apt-get install -y tesseract-ocr tesseract-ocr-eng && pip install -r requirements.txt
-    startCommand: gunicorn app:app
+    runtime: docker
+    rootDir: Backend
+    dockerfilePath: ./Dockerfile
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.0
