@@ -5,6 +5,7 @@ import os
 from pathlib import PurePath
 import shutil
 import sys
+import time
 import zipfile
 
 import pymupdf as fitz
@@ -17,7 +18,22 @@ MAX_EXTRACTED_CHARS = 20_000
 MAX_PDF_PAGES = 25
 MAX_OCR_PDF_PAGES = 10
 MAX_IMAGE_PIXELS = 40_000_000
-OCR_TIMEOUT_SECONDS = 15
+MAX_OCR_PDF_PAGE_PIXELS = 20_000_000
+OCR_RENDER_SCALE = 2.0
+
+
+def _bounded_timeout(name, default, minimum, maximum):
+    try:
+        configured = int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        configured = default
+    return min(max(configured, minimum), maximum)
+
+
+OCR_TIMEOUT_SECONDS = _bounded_timeout("SCAMCHECK_OCR_TIMEOUT_SECONDS", 45, 5, 120)
+OCR_DOCUMENT_TIMEOUT_SECONDS = _bounded_timeout(
+    "SCAMCHECK_OCR_DOCUMENT_TIMEOUT_SECONDS", 120, 30, 300
+)
 
 SUPPORTED_TYPES = {
     ".pdf": {"application/pdf"},
@@ -129,7 +145,8 @@ def _configure_tesseract(pytesseract):
     return None
 
 
-def _run_ocr(image):
+def _run_ocr(image, timeout_seconds=None, context="image"):
+    timeout_seconds = OCR_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     try:
         import pytesseract
         if not _configure_tesseract(pytesseract):
@@ -137,7 +154,7 @@ def _run_ocr(image):
                 "Tesseract OCR executable was not found. Install Tesseract and add it to PATH, "
                 "set TESSERACT_CMD to the executable path, or set TESSERACT_INSTALL_DIR to its folder."
             )
-        return pytesseract.image_to_string(image, timeout=OCR_TIMEOUT_SECONDS)
+        return pytesseract.image_to_string(image, timeout=timeout_seconds)
     except ImportError as exc:
         raise ExtractionError("OCR is unavailable because its Python package is not installed.") from exc
     except ExtractionError:
@@ -150,8 +167,13 @@ def _run_ocr(image):
     except RuntimeError as exc:
         if "Tesseract process timeout" not in str(exc):
             raise ExtractionError("Tesseract OCR could not process this image. Check the image and OCR runtime.") from exc
+        next_step = (
+            "Try a smaller, clearer image."
+            if context == "image"
+            else "Try a smaller or clearer scan, or split the PDF into fewer pages."
+        )
         raise ExtractionError(
-            f"OCR took longer than {OCR_TIMEOUT_SECONDS} seconds. Try a smaller, clearer image."
+            f"OCR took longer than {timeout_seconds:g} seconds while processing {context}. {next_step}"
         ) from exc
     except Exception as exc:
         raise ExtractionError("Tesseract OCR could not process this image. Check the image and OCR runtime.") from exc
@@ -180,10 +202,44 @@ def _read_pdf(data):
             )
 
         ocr_pages = []
-        for page in document:
-            pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
-            image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
-            ocr_pages.append(_run_ocr(image))
+        document_started = time.monotonic()
+        for page_index, page in enumerate(document, start=1):
+            page_width = int(page.rect.width * OCR_RENDER_SCALE + 0.5)
+            page_height = int(page.rect.height * OCR_RENDER_SCALE + 0.5)
+            if page_width <= 0 or page_height <= 0 or page_width * page_height > MAX_OCR_PDF_PAGE_PIXELS:
+                raise ExtractionError(
+                    f"Scanned PDF page {page_index} is too large to OCR safely "
+                    f"(maximum {MAX_OCR_PDF_PAGE_PIXELS:,} rendered pixels per page)."
+                )
+
+            remaining = OCR_DOCUMENT_TIMEOUT_SECONDS - (time.monotonic() - document_started)
+            if remaining <= 0:
+                raise ExtractionError(
+                    f"Scanned PDF OCR exceeded the {OCR_DOCUMENT_TIMEOUT_SECONDS}-second document limit "
+                    f"before page {page_index} of {document.page_count}. Split the PDF into fewer pages."
+                )
+
+            pixmap = page.get_pixmap(
+                matrix=fitz.Matrix(OCR_RENDER_SCALE, OCR_RENDER_SCALE),
+                colorspace=fitz.csGRAY,
+                alpha=False,
+            )
+            try:
+                remaining = OCR_DOCUMENT_TIMEOUT_SECONDS - (time.monotonic() - document_started)
+                if remaining <= 0:
+                    raise ExtractionError(
+                        f"Scanned PDF OCR exceeded the {OCR_DOCUMENT_TIMEOUT_SECONDS}-second document limit "
+                        f"while rendering page {page_index} of {document.page_count}. Split the PDF into fewer pages."
+                    )
+                timeout_seconds = min(OCR_TIMEOUT_SECONDS, remaining)
+                with Image.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples) as image:
+                    ocr_pages.append(_run_ocr(
+                        image,
+                        timeout_seconds=timeout_seconds,
+                        context=f"scanned PDF page {page_index} of {document.page_count}",
+                    ))
+            finally:
+                del pixmap
         ocr_text = "\n".join(ocr_pages).strip()
         if not ocr_text:
             raise ExtractionError("No readable text was found in the PDF, including OCR results.")

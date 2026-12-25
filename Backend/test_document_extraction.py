@@ -22,6 +22,15 @@ def make_pdf(text="A complete opportunity posting with responsibilities, eligibi
     return data
 
 
+def make_scanned_pdf(page_count=2):
+    document = fitz.open()
+    for _ in range(page_count):
+        document.new_page()
+    data = document.tobytes()
+    document.close()
+    return data
+
+
 def make_docx(text="Internship details and application steps."):
     document = Document()
     if text:
@@ -154,11 +163,27 @@ class DocumentExtractionTests(unittest.TestCase):
         import pytesseract
 
         with patch.dict(os.environ, {"TESSERACT_CMD": r"C:\tools\tesseract.exe"}), patch.object(
+            extraction, "OCR_TIMEOUT_SECONDS", 23
+        ), patch.object(
             pytesseract, "image_to_string", side_effect=RuntimeError("Tesseract process timeout")
         ):
             result = extraction.extract_document("scan.png", "image/png", make_image("PNG"))
         self.assertEqual(result["status"], "error")
-        self.assertIn("OCR took longer", result["error"])
+        self.assertIn("OCR took longer than 23 seconds while processing image", result["error"])
+
+    def test_pdf_ocr_timeout_names_the_page_and_uses_configured_limit(self):
+        import pytesseract
+
+        with patch.dict(os.environ, {"TESSERACT_CMD": r"C:\tools\tesseract.exe"}), patch.object(
+            extraction, "OCR_TIMEOUT_SECONDS", 37
+        ), patch.object(
+            pytesseract, "image_to_string", side_effect=RuntimeError("Tesseract process timeout")
+        ) as ocr:
+            result = extraction.extract_document("scan.pdf", "application/pdf", make_scanned_pdf(2))
+        self.assertEqual(result["status"], "error")
+        self.assertIn("37 seconds", result["error"])
+        self.assertIn("scanned PDF page 1 of 2", result["error"])
+        self.assertEqual(ocr.call_args.kwargs["timeout"], 37)
 
     def test_scanned_pdf_ocr_is_mocked(self):
         with patch.object(extraction, "_run_ocr", return_value="OCR from scanned page") as ocr:
@@ -166,6 +191,52 @@ class DocumentExtractionTests(unittest.TestCase):
         self.assertEqual(result["status"], "success")
         self.assertTrue(result["ocr_used"])
         ocr.assert_called_once()
+
+    def test_multi_page_scanned_pdf_ocr_runs_once_per_page_and_combines_text(self):
+        with patch.object(extraction, "_run_ocr", side_effect=["First scanned page", "Second scanned page"]) as ocr:
+            result = extraction.extract_document("scan.pdf", "application/pdf", make_scanned_pdf(2))
+
+        self.assertEqual(result["status"], "success")
+        self.assertTrue(result["ocr_used"])
+        self.assertEqual(result["text"], "First scanned page\nSecond scanned page")
+        self.assertEqual(ocr.call_count, 2)
+        self.assertEqual([call.kwargs["context"] for call in ocr.call_args_list], [
+            "scanned PDF page 1 of 2", "scanned PDF page 2 of 2",
+        ])
+        self.assertTrue(all(call.args[0].mode == "L" for call in ocr.call_args_list))
+
+    def test_multi_page_scanned_pdf_obeys_total_document_timeout(self):
+        elapsed = [0.0]
+
+        def slow_page_ocr(*_args, **_kwargs):
+            elapsed[0] += 31.0
+            return "OCR page"
+
+        with patch.object(extraction, "OCR_DOCUMENT_TIMEOUT_SECONDS", 30), patch.object(
+            extraction.time, "monotonic", side_effect=lambda: elapsed[0]
+        ), patch.object(extraction, "_run_ocr", side_effect=slow_page_ocr) as ocr:
+            result = extraction.extract_document("scan.pdf", "application/pdf", make_scanned_pdf(2))
+
+        self.assertEqual(result["status"], "error")
+        self.assertIn("30-second document limit", result["error"])
+        self.assertIn("before page 2 of 2", result["error"])
+        self.assertEqual(ocr.call_count, 1)
+
+    def test_pdf_ocr_rejects_excessive_render_dimensions_before_allocation(self):
+        with patch.object(extraction, "MAX_OCR_PDF_PAGE_PIXELS", 1000), patch.object(
+            extraction, "_run_ocr"
+        ) as ocr:
+            result = extraction.extract_document("large-page.pdf", "application/pdf", make_scanned_pdf(1))
+
+        self.assertEqual(result["status"], "error")
+        self.assertIn("too large to OCR safely", result["error"])
+        ocr.assert_not_called()
+
+    def test_ocr_timeout_configuration_is_bounded(self):
+        with patch.dict(os.environ, {"SCAMCHECK_OCR_TIMEOUT_SECONDS": "900"}):
+            self.assertEqual(extraction._bounded_timeout("SCAMCHECK_OCR_TIMEOUT_SECONDS", 45, 5, 120), 120)
+        with patch.dict(os.environ, {"SCAMCHECK_OCR_DOCUMENT_TIMEOUT_SECONDS": "invalid"}):
+            self.assertEqual(extraction._bounded_timeout("SCAMCHECK_OCR_DOCUMENT_TIMEOUT_SECONDS", 120, 30, 300), 120)
 
     def test_empty_and_corrupted_files_fail_clearly(self):
         empty = extraction.extract_document("empty.txt", "text/plain", b"")
